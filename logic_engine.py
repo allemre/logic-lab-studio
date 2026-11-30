@@ -109,44 +109,91 @@ class SynthesizedCircuit:
     minimized_equations: Dict[str, str]     # SOP / okunaklı denklem
     mapped_equations: Dict[str, str]        # Seçilen kapılarla elde edilen denklem
     gate_counts: Dict[str, int] = field(default_factory=dict)
+    is_sequential: bool = False             # Flip-Flop / Latch geri beslemeli ardışıl devre mi?
+    circuit_title: str = ""                 # Örn: "Master-Slave JK Flip-Flop (Pr & Cr)"
 
-    def evaluate_state(self, input_bits: Dict[str, int]) -> Tuple[Dict[str, int], Dict[str, int]]:
+    def _eval_single_gate(self, g: GateInstance, sig: Dict[str, int]) -> int:
+        in_vals = [sig.get(inp, 0) for inp in g.inputs]
+        gt = g.gate_type
+        if gt == "NOT":
+            return 1 - (in_vals[0] if in_vals else 0)
+        if gt == "AND":
+            return 1 if all(v == 1 for v in in_vals) else 0
+        if gt == "NAND":
+            return 0 if all(v == 1 for v in in_vals) else 1
+        if gt == "OR":
+            return 1 if any(v == 1 for v in in_vals) else 0
+        if gt == "NOR":
+            return 0 if any(v == 1 for v in in_vals) else 1
+        if gt == "XOR":
+            val = 0
+            for v in in_vals:
+                val ^= v
+            return val
+        if gt == "XNOR":
+            val = 0
+            for v in in_vals:
+                val ^= v
+            return 1 - val
+        return 0
+
+    def default_initial_signals(self) -> Dict[str, int]:
+        """Ardışıl (Flip-Flop / Latch) devreler için kararlı Q=0, Q'=1 başlangıç belleği üretir."""
+        init_sig: Dict[str, int] = {"GND": 0, "0": 0, "VCC": 1, "1": 1}
+        comp_drivers = {
+            drv
+            for oname, drv in self.output_drivers.items()
+            if oname.endswith("'") or "bar" in oname.lower() or oname.lower().endswith("n")
+        }
+        for g in self.gates:
+            init_sig[g.gate_id] = 1 if g.gate_id in comp_drivers else 0
+        return init_sig
+
+    def evaluate_state(
+        self,
+        input_bits: Dict[str, int],
+        prev_signals: Optional[Dict[str, int]] = None,
+    ) -> Tuple[Dict[str, int], Dict[str, int]]:
         """
         Verilen giriş bitleri için tüm sinyallerin (kapı çıkışları dahil) ve devre çıkışlarının
-        0/1 değerlerini hesaplar.
+        0/1 değerlerini hesaplar. Geri beslemeli (Flip-Flop / Latch) devrelerde prev_signals
+        bellek durumundan başlayarak katman sıralı Gauss-Seidel yakınsaması uygular.
         Dönüş: (signal_values, output_values)
         """
         sig: Dict[str, int] = {"GND": 0, "0": 0, "VCC": 1, "1": 1}
+        if prev_signals:
+            for k, v in prev_signals.items():
+                sig[k] = 1 if v else 0
+        elif self.is_sequential:
+            sig.update(self.default_initial_signals())
+
         for name in self.input_names:
             sig[name] = 1 if input_bits.get(name, 0) else 0
 
-        for g in self.gates:
-            in_vals = [sig.get(inp, 0) for inp in g.inputs]
-            gt = g.gate_type
-            if gt == "NOT":
-                val = 1 - in_vals[0]
-            elif gt == "AND":
-                val = 1 if all(v == 1 for v in in_vals) else 0
-            elif gt == "NAND":
-                val = 0 if all(v == 1 for v in in_vals) else 1
-            elif gt == "OR":
-                val = 1 if any(v == 1 for v in in_vals) else 0
-            elif gt == "NOR":
-                val = 0 if any(v == 1 for v in in_vals) else 1
-            elif gt == "XOR":
-                val = 0
-                for v in in_vals:
-                    val ^= v
-            elif gt == "XNOR":
-                val = 0
-                for v in in_vals:
-                    val ^= v
-                val = 1 - val
-            else:
-                val = 0
-            sig[g.gate_id] = val
+        if not self.is_sequential:
+            for g in self.gates:
+                sig[g.gate_id] = self._eval_single_gate(g, sig)
+        else:
+            ordered = sorted(self.gates, key=lambda x: (x.stage, x.number))
+            for _ in range(48):
+                changed = False
+                for oname, drv in self.output_drivers.items():
+                    if drv in sig:
+                        sig[oname] = sig[drv]
+                for g in ordered:
+                    new_v = self._eval_single_gate(g, sig)
+                    if sig.get(g.gate_id) != new_v:
+                        sig[g.gate_id] = new_v
+                        changed = True
+                for oname, drv in self.output_drivers.items():
+                    if drv in sig:
+                        sig[oname] = sig[drv]
+                if not changed:
+                    break
 
         out_vals = {out_name: sig.get(drv, 0) for out_name, drv in self.output_drivers.items()}
+        for out_name, val in out_vals.items():
+            sig[out_name] = val
         return sig, out_vals
 
 
@@ -1082,6 +1129,12 @@ IC_74XX_SPECS: Dict[str, Tuple[str, List[Tuple[Tuple[int, ...], int]]]] = {
     "XNOR": ("74266", [((1, 2), 3), ((5, 6), 4), ((8, 9), 10), ((12, 13), 11)]),
 }
 
+IC_3INPUT_74XX_SPECS: Dict[str, Tuple[str, List[Tuple[Tuple[int, ...], int]]]] = {
+    "NAND": ("7410", [((1, 2, 13), 12), ((3, 4, 5), 6), ((9, 10, 11), 8)]),
+    "AND": ("7411", [((1, 2, 13), 12), ((3, 4, 5), 6), ((9, 10, 11), 8)]),
+    "NOR": ("7427", [((1, 2, 13), 12), ((3, 4, 5), 6), ((9, 10, 11), 8)]),
+}
+
 IC_MULTI_INPUT_NAMES: Dict[Tuple[str, int], str] = {
     ("AND", 3): "7411",
     ("AND", 4): "7421",
@@ -1093,17 +1146,20 @@ IC_MULTI_INPUT_NAMES: Dict[Tuple[str, int], str] = {
 
 
 def _assign_74xx_pin_hint(gate_type: str, num_inputs: int, slots_used: Dict[str, int]) -> str:
+    spec = None
     if gate_type == "NOT" or num_inputs == 2:
         spec = IC_74XX_SPECS.get(gate_type)
-        if spec:
-            chip_code, pin_list = spec
-            idx = slots_used.get(chip_code, 0)
-            slots_used[chip_code] = idx + 1
-            chip_no = (idx // len(pin_list)) + 1
-            in_pins, out_pin = pin_list[idx % len(pin_list)]
-            in_str = ",".join(str(p) for p in in_pins)
-            prefix = f"{chip_code}" if chip_no == 1 else f"{chip_code}#{chip_no}"
-            return f"{prefix} (G:{in_str}→Ç:{out_pin})"
+    elif num_inputs == 3:
+        spec = IC_3INPUT_74XX_SPECS.get(gate_type)
+    if spec:
+        chip_code, pin_list = spec
+        idx = slots_used.get(chip_code, 0)
+        slots_used[chip_code] = idx + 1
+        chip_no = (idx // len(pin_list)) + 1
+        in_pins, out_pin = pin_list[idx % len(pin_list)]
+        in_str = ",".join(str(p) for p in in_pins)
+        prefix = f"{chip_code}" if chip_no == 1 else f"{chip_code}#{chip_no}"
+        return f"{prefix} (G:{in_str}→Ç:{out_pin})"
     multi = IC_MULTI_INPUT_NAMES.get((gate_type, num_inputs))
     if multi:
         return f"{multi} ({num_inputs}G)"
@@ -1149,12 +1205,17 @@ def build_student_wiring_guide(
 
     # Gerekli 74xx entegre / malzeme özeti
     chip_totals: Dict[str, int] = {}
+    chip_capacities: Dict[str, int] = {}
     for g in circuit.gates:
+        spec = None
         if g.gate_type == "NOT" or len(g.inputs) == 2:
             spec = IC_74XX_SPECS.get(g.gate_type)
-            if spec:
-                code, plist = spec
-                chip_totals[code] = chip_totals.get(code, 0) + 1
+        elif len(g.inputs) == 3:
+            spec = IC_3INPUT_74XX_SPECS.get(g.gate_type)
+        if spec:
+            code, plist = spec
+            chip_totals[code] = chip_totals.get(code, 0) + 1
+            chip_capacities[code] = len(plist)
 
     lines.append("1) GEREKLİ MALZEME LİSTESİ:")
     if spdt_vars and pb_vars:
@@ -1172,6 +1233,12 @@ def build_student_wiring_guide(
                 needed_ics = (cnt + len(plist) - 1) // len(plist)
                 extra = f"  →  {needed_ics} adet {code} entegresi yeterli"
             lines.append(f"   • Kapı      : {cnt} adet {gt} kapısı{extra}")
+        if any(len(x.inputs) == 3 for x in circuit.gates) and chip_totals:
+            ic_summary = ", ".join(
+                f"{(used + chip_capacities[c] - 1) // chip_capacities[c]}× {c}"
+                for c, used in sorted(chip_totals.items())
+            )
+            lines.append(f"   • Entegreler: {ic_summary}")
     lines.append(f"   • Çıkışlar  : {len(circuit.output_names)} adet {resistor_ohms} Direnç + {led_color} LED + GND")
     if chip_totals:
         lines.append("   * ÖNEMLİ BREADBOARD NOTU: Kullandığın her 74xx entegresinin")
@@ -1302,3 +1369,650 @@ def build_truth_table_latex(
                 tab_lines.append(f"% \\[ {lo} = {leq} \\]")
 
     return "\n".join(tab_lines)
+
+
+# ==============================================================================
+# 7) ARDIŞIL DEVRE (FLIP-FLOP / LATCH) & KAPI NETLIST SİMÜLASYON MOTORU
+# ==============================================================================
+
+def normalize_signal_alias(raw: str) -> str:
+    """\\bar{Q}, Q̄, ~Q, /Q, Q_bar gibi tamamlayıcı yazımları standart Q' biçimine çevirir."""
+    s = str(raw).strip()
+    if not s:
+        return s
+    # Unicode üst çizgi (combining overline \u0304 / \u0305)
+    if "\u0304" in s or "\u0305" in s:
+        base = s.replace("\u0304", "").replace("\u0305", "").strip()
+        return f"{base}'"
+    m_bar = re.match(r"^\\(?:overline|bar)\s*\{\s*([A-Za-z0-9_]+)\s*\}$", s)
+    if m_bar:
+        return f"{m_bar.group(1)}'"
+    if (s.startswith("~") or s.startswith("/") or s.startswith("!")) and len(s) >= 2:
+        return f"{s[1:].strip()}'"
+    m_suf = re.match(r"^([A-Za-z0-9]+)_(?:bar|not|n)$", s, re.IGNORECASE)
+    if m_suf:
+        return f"{m_suf.group(1)}'"
+    if s.lower() == "qbar":
+        return "Q'"
+    return s
+
+
+def build_circuit_from_netlist(
+    inputs: Sequence[str],
+    outputs: Sequence[str],
+    gates_spec: Sequence[Dict[str, object]],
+    output_drivers: Dict[str, str],
+    title: str = "Ardışıl Flip-Flop / Kapı Devresi",
+    force_sequential: Optional[bool] = None,
+) -> SynthesizedCircuit:
+    """
+    Görselden (OCR) veya şablondan gelen kapı bağlantıları (geri besleme döngüleri dahil)
+    üzerinden doğrudan numaralı (1..N), 74xx bacak ipuçlu SynthesizedCircuit nesnesi üretir.
+    """
+    in_list = [normalize_signal_alias(v) for v in inputs if str(v).strip()]
+    out_list = [normalize_signal_alias(o) for o in outputs if str(o).strip()]
+    if not in_list:
+        raise ValueError("Netlist için en az 1 giriş sinyali gereklidir.")
+    if not out_list:
+        out_list = ["Q"]
+
+    raw_gates: List[Tuple[str, str, List[str], Optional[int]]] = []
+    known_gate_ids: Set[str] = set()
+    for idx, g_dict in enumerate(gates_spec, start=1):
+        gid = str(g_dict.get("id") or f"G{idx}").strip()
+        gtype = str(g_dict.get("type") or "NAND").strip().upper()
+        if gtype == "INV" or gtype == "INVERTER" or gtype == "BUFFER_INV":
+            gtype = "NOT"
+        if gtype not in ALL_GATE_TYPES:
+            raise ValueError(f"Desteklenmeyen kapı tipi: {gtype}")
+        raw_ins = g_dict.get("inputs") or []
+        if not isinstance(raw_ins, (list, tuple)) or not raw_ins:
+            raise ValueError(f"{gid} kapısının giriş listesi boş.")
+        norm_ins = [normalize_signal_alias(str(x)) for x in raw_ins if str(x).strip()]
+        if gtype == "NOT":
+            norm_ins = [norm_ins[0]]
+        elif len(norm_ins) == 1:
+            norm_ins = [norm_ins[0], norm_ins[0]]
+        st_raw = g_dict.get("stage", None)
+        st_val = int(st_raw) if isinstance(st_raw, (int, float)) or (isinstance(st_raw, str) and st_raw.strip().isdigit()) else None
+        raw_gates.append((gid, gtype, norm_ins, st_val))
+        known_gate_ids.add(gid)
+
+    # Çıkış sürücülerini normalize et (Q -> G8, Q' -> G9 vb.)
+    norm_drivers: Dict[str, str] = {}
+    for oname in out_list:
+        drv = normalize_signal_alias(str(output_drivers.get(oname, "")))
+        if not drv:
+            # Çıkış ismiyle aynı id'ye sahip kapı varsa veya son kapılarla eşleşiyorsa bul
+            for gid, _, _, _ in reversed(raw_gates):
+                if gid not in norm_drivers.values():
+                    drv = gid
+                    break
+        norm_drivers[oname] = drv
+
+    # Eğer bir kapının girişinde çıkış etiketi (örn. "Q" veya "Q'") yazılmışsa gerçek sürücü kapı ID'sine çevir!
+    alias_to_driver = {oname: drv for oname, drv in norm_drivers.items() if drv in known_gate_ids}
+    resolved_gates: List[Tuple[str, str, List[str], Optional[int]]] = []
+    for gid, gtype, gins, st_val in raw_gates:
+        new_ins = [alias_to_driver.get(inp, inp) for inp in gins]
+        resolved_gates.append((gid, gtype, new_ins, st_val))
+
+    # Geri besleme (döngü) tespiti ve otomatik katman (stage) hesabı
+    order_index = {gid: i for i, (gid, _, _, _) in enumerate(resolved_gates)}
+    has_cycle = False
+    adj: Dict[str, List[str]] = {gid: [] for gid in known_gate_ids}
+    for gid, _, gins, _ in resolved_gates:
+        for inp in gins:
+            if inp in known_gate_ids:
+                adj[inp].append(gid)
+                if order_index[inp] >= order_index[gid]:
+                    has_cycle = True
+
+    # DFS ile döngü kontrolü (sıra bağımsız kesin kontrol)
+    vis_state: Dict[str, int] = {}
+
+    def _dfs_cycle(u: str) -> bool:
+        vis_state[u] = 1
+        for v in adj.get(u, []):
+            st = vis_state.get(v, 0)
+            if st == 1:
+                return True
+            if st == 0 and _dfs_cycle(v):
+                return True
+        vis_state[u] = 2
+        return False
+
+    for gid in known_gate_ids:
+        if vis_state.get(gid, 0) == 0 and _dfs_cycle(gid):
+            has_cycle = True
+
+    computed_stage: Dict[str, int] = {}
+    if all(st_val is not None for _, _, _, st_val in resolved_gates):
+        for gid, _, _, st_val in resolved_gates:
+            computed_stage[gid] = int(st_val)  # type: ignore[arg-type]
+    else:
+        for gid, _, _, st_val in resolved_gates:
+            computed_stage[gid] = int(st_val) if st_val is not None else 0
+        # İleri yönlü kenarlar üzerinden katman yayılımı (geri besleme kenarlarını hariç tutarak)
+        for _ in range(len(resolved_gates) + 2):
+            for gid, _, gins, st_val in resolved_gates:
+                if st_val is not None:
+                    continue
+                cand = 0
+                for inp in gins:
+                    if inp in known_gate_ids and order_index[inp] < order_index[gid]:
+                        cand = max(cand, computed_stage[inp] + 1)
+                computed_stage[gid] = cand
+
+    # Katmanları 0..K ardışık olacak şekilde sıkıştır ve kapı numaralarını (1..N) ata
+    unique_stages = sorted(set(computed_stage.values()))
+    stage_remap = {old_s: new_s for new_s, old_s in enumerate(unique_stages)}
+
+    sorted_specs = sorted(
+        resolved_gates,
+        key=lambda item: (stage_remap[computed_stage[item[0]]], order_index[item[0]]),
+    )
+
+    slots_used: Dict[str, int] = {}
+    counts: Dict[str, int] = {}
+    gate_instances: List[GateInstance] = []
+    eq_by_gate: Dict[str, str] = {}
+
+    for num_idx, (gid, gtype, gins, _) in enumerate(sorted_specs, start=1):
+        st_norm = stage_remap[computed_stage[gid]]
+        ic_hint = _assign_74xx_pin_hint(gtype, len(gins), slots_used)
+        counts[gtype] = counts.get(gtype, 0) + 1
+        gate_instances.append(
+            GateInstance(
+                gate_id=gid,
+                gate_type=gtype,
+                inputs=gins,
+                stage=st_norm,
+                number=num_idx,
+                ic_hint=ic_hint,
+            )
+        )
+        eq_by_gate[gid] = f"{gtype}({', '.join(gins)})"
+
+    is_seq = bool(force_sequential) if force_sequential is not None else has_cycle
+
+    min_eqs: Dict[str, str] = {}
+    map_eqs: Dict[str, str] = {}
+    gate_num_of = {g.gate_id: g.number for g in gate_instances}
+    for oname in out_list:
+        drv = norm_drivers[oname]
+        if drv in eq_by_gate:
+            g_obj = next(g for g in gate_instances if g.gate_id == drv)
+            readable_ins = [
+                next((ok for ok, dv in norm_drivers.items() if dv == x and ok != oname), f"[{gate_num_of[x]}]" if x in gate_num_of else x)
+                for x in g_obj.inputs
+            ]
+            min_eqs[oname] = f"{g_obj.gate_type}({', '.join(readable_ins)})"
+            map_eqs[oname] = f"[{g_obj.number}] {eq_by_gate[drv]}"
+        else:
+            min_eqs[oname] = drv
+            map_eqs[oname] = drv
+
+    return SynthesizedCircuit(
+        input_names=in_list,
+        output_names=out_list,
+        gates=gate_instances,
+        output_drivers=norm_drivers,
+        minimized_equations=min_eqs,
+        mapped_equations=map_eqs,
+        gate_counts=counts,
+        is_sequential=is_seq,
+        circuit_title=title,
+    )
+
+
+def is_netlist_text(text: str) -> bool:
+    """Metin kutusundaki ifadenin kapı netlisti (örn. G1 = NAND(Q', J, CLK)) olup olmadığını algılar."""
+    gate_pat = re.compile(
+        r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:AND|OR|NOT|NAND|NOR|XOR|XNOR|INV)\s*\(",
+        re.IGNORECASE,
+    )
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        if gate_pat.match(s):
+            return True
+    return False
+
+
+def format_circuit_as_netlist_text(circuit: SynthesizedCircuit) -> str:
+    """Ardışıl devreyi kullanıcının okuyup düzenleyebileceği netlist metnine dönüştürür."""
+    lines: List[str] = []
+    if circuit.circuit_title:
+        lines.append(f"# {circuit.circuit_title}")
+    inv_driver = {drv: oname for oname, drv in circuit.output_drivers.items()}
+    for g in circuit.gates:
+        ins_disp = [inv_driver.get(x, x) for x in g.inputs]
+        lines.append(f"{g.gate_id} = {g.gate_type}({', '.join(ins_disp)}) @{g.stage}")
+    for oname in circuit.output_names:
+        lines.append(f"{oname} = {circuit.output_drivers[oname]}")
+    return "\n".join(lines)
+
+
+def parse_netlist_text(
+    raw_text: str,
+    explicit_inputs: Optional[Sequence[str]] = None,
+    explicit_outputs: Optional[Sequence[str]] = None,
+) -> SynthesizedCircuit:
+    """
+    Kullanıcının metin kutusuna yazdığı kapı netlistini ayrıştırıp SynthesizedCircuit üretir:
+      G1 = NAND(Q', J, CLK) @0
+      ...
+      Q = G8
+      Q' = G9
+    """
+    title = "Özel Kapı / Flip-Flop Devresi"
+    gates_spec: List[Dict[str, object]] = []
+    out_drivers: Dict[str, str] = {}
+    gate_ids: Set[str] = set()
+
+    gate_re = re.compile(
+        r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(AND|OR|NOT|NAND|NOR|XOR|XNOR|INV)\s*\(([^)]*)\)\s*(?:@\s*(\d+))?$",
+        re.IGNORECASE,
+    )
+
+    assign_lines: List[Tuple[str, str]] = []
+    for raw_ln in raw_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#"):
+            hdr = ln.lstrip("#").strip()
+            if hdr:
+                title = hdr
+            continue
+        for sub in ln.split(";"):
+            s = sub.strip()
+            if not s:
+                continue
+            m = gate_re.match(s)
+            if m:
+                gid = m.group(1).strip()
+                gtype = m.group(2).upper()
+                ins = [normalize_signal_alias(x) for x in m.group(3).split(",") if x.strip()]
+                st = int(m.group(4)) if m.group(4) is not None else None
+                gates_spec.append({"id": gid, "type": gtype, "inputs": ins, "stage": st})
+                gate_ids.add(gid)
+            elif "=" in s:
+                lhs, rhs = s.split("=", 1)
+                assign_lines.append((normalize_signal_alias(lhs.strip()), normalize_signal_alias(rhs.strip())))
+
+    if not gates_spec:
+        raise ValueError("Geçerli bir kapı tanımı bulunamadı (Örn: G1 = NAND(A, B)).")
+
+    for lhs, rhs in assign_lines:
+        out_drivers[lhs] = rhs
+
+    outs = list(explicit_outputs) if explicit_outputs else list(out_drivers.keys())
+    if not outs:
+        outs = ["Q"]
+        out_drivers["Q"] = str(gates_spec[-1]["id"])
+
+    # Giriş isimleri verilmemişse kapı girişlerinde geçen ama kapı/çıkış olmayan sinyalleri otomatik bul
+    if explicit_inputs:
+        ins_final = [normalize_signal_alias(x) for x in explicit_inputs if str(x).strip()]
+    else:
+        known_internal = set(gate_ids) | set(outs) | {"VCC", "GND", "0", "1"}
+        ins_final = []
+        for g in gates_spec:
+            for x in g["inputs"]:  # type: ignore[attr-defined]
+                if x not in known_internal and x not in ins_final:
+                    ins_final.append(x)
+
+    return build_circuit_from_netlist(
+        inputs=ins_final,
+        outputs=outs,
+        gates_spec=gates_spec,
+        output_drivers=out_drivers,
+        title=title,
+    )
+
+
+@dataclass
+class SequentialStepResult:
+    input_bits: Dict[str, int]
+    signal_values: Dict[str, int]
+    output_values: Dict[str, int]
+    note: str = ""
+
+
+def simulate_sequential_timeline(
+    circuit: SynthesizedCircuit,
+    steps: Sequence[Tuple[Dict[str, int], str]],
+) -> List[SequentialStepResult]:
+    """
+    Ardışıl (Flip-Flop / Latch) devreyi Adım 0'dan Adım K'ye kadar sırayla koşturur;
+    her adımda önceki adımın kapı bellek durumunu (prev_signals) korur!
+    """
+    results: List[SequentialStepResult] = []
+    prev_sig: Optional[Dict[str, int]] = None
+    for step_bits, note in steps:
+        clean_bits = {v: (1 if step_bits.get(v, 0) else 0) for v in circuit.input_names}
+        sig_vals, out_vals = circuit.evaluate_state(clean_bits, prev_signals=prev_sig)
+        prev_sig = dict(sig_vals)
+        results.append(
+            SequentialStepResult(
+                input_bits=clean_bits,
+                signal_values=sig_vals,
+                output_values=out_vals,
+                note=note,
+            )
+        )
+    return results
+
+
+def generate_default_sequential_steps(
+    circuit: SynthesizedCircuit,
+    ocr_steps: Optional[Sequence[dict]] = None,
+) -> List[Tuple[Dict[str, int], str]]:
+    """
+    Görselden okunan yeni bir Flip-Flop / Latch devresi için karakteristik davranışları
+    (Reset/Clear, Hold, Set, Clock Yükselen/Düşen Kenar, Toggle) gösteren adım dizisi üretir.
+    """
+    ins = circuit.input_names
+    if ocr_steps:
+        parsed_steps: List[Tuple[Dict[str, int], str]] = []
+        for item in ocr_steps:
+            if isinstance(item, dict) and isinstance(item.get("bits"), dict):
+                bmap = {v: (1 if int(item["bits"].get(v, 0)) == 1 else 0) for v in ins}
+                parsed_steps.append((bmap, str(item.get("note", ""))))
+        if len(parsed_steps) >= 2:
+            return parsed_steps
+
+    upper_map = {v.upper(): v for v in ins}
+    clk_v = next((upper_map[k] for k in ("CLK", "CLOCK", "CP", "C", "EN", "E", "G") if k in upper_map), None)
+    pr_v = next((upper_map[k] for k in ("PR", "PRE", "PRESET", "SD") if k in upper_map), None)
+    cr_v = next((upper_map[k] for k in ("CR", "CLR", "CLEAR", "RST", "RESET", "RD") if k in upper_map), None)
+
+    def _base() -> Dict[str, int]:
+        d = {v: 0 for v in ins}
+        # NAND tabanlı Pr / Cr girişleri genellikle aktif-düşüktür (normal çalışmada 1 tutulur)
+        if pr_v:
+            d[pr_v] = 1
+        if cr_v:
+            d[cr_v] = 1
+        return d
+
+    steps: List[Tuple[Dict[str, int], str]] = []
+
+    # 1) JK Flip-Flop ailesi
+    if "J" in upper_map and "K" in upper_map and clk_v:
+        jv, kv = upper_map["J"], upper_map["K"]
+        if cr_v:
+            s0 = _base()
+            s0[cr_v] = 0
+            steps.append((s0, "Async Clear (Q=0)"))
+        steps.append((_base(), "Tutma / Hold (CLK=0)"))
+        for j_val, k_val, lbl in [
+            (1, 0, "Set (J=1, K=0)"),
+            (0, 0, "Tutma (J=0, K=0)"),
+            (0, 1, "Reset (J=0, K=1)"),
+            (1, 1, "Toggle #1 (J=1, K=1)"),
+            (1, 1, "Toggle #2 (J=1, K=1)"),
+        ]:
+            s_hi = _base()
+            s_hi[jv], s_hi[kv], s_hi[clk_v] = j_val, k_val, 1
+            steps.append((s_hi, f"{lbl} — CLK=1 (Master)"))
+            s_lo = _base()
+            s_lo[jv], s_lo[kv], s_lo[clk_v] = j_val, k_val, 0
+            steps.append((s_lo, f"{lbl} — CLK=0 (Slave Çıkış)"))
+        if pr_v:
+            sp = _base()
+            sp[pr_v] = 0
+            steps.append((sp, "Async Preset (Q=1)"))
+        return steps
+
+    # 2) D Latch / D Flip-Flop ailesi
+    if "D" in upper_map and clk_v:
+        dv = upper_map["D"]
+        if cr_v:
+            s0 = _base()
+            s0[cr_v] = 0
+            steps.append((s0, "Async Clear (Q=0)"))
+        for d_val, lbl in [(1, "Set (D=1)"), (0, "Reset (D=0)"), (1, "Set (D=1)")]:
+            s1 = _base()
+            s1[dv], s1[clk_v] = d_val, 1
+            steps.append((s1, f"{lbl} — {clk_v}=1"))
+            s2 = _base()
+            s2[dv], s2[clk_v] = d_val, 0
+            steps.append((s2, f"Bellek Tutma — {clk_v}=0"))
+        return steps
+
+    # 3) T Flip-Flop ailesi
+    if "T" in upper_map and clk_v:
+        tv = upper_map["T"]
+        if cr_v:
+            s0 = _base()
+            s0[cr_v] = 0
+            steps.append((s0, "Async Clear (Q=0)"))
+        steps.append((_base(), "Başlangıç (T=0, CLK=0)"))
+        for k_i in range(1, 4):
+            s1 = _base()
+            s1[tv], s1[clk_v] = 1, 1
+            steps.append((s1, f"Toggle #{k_i} (CLK=1)"))
+            s2 = _base()
+            s2[tv], s2[clk_v] = 1, 0
+            steps.append((s2, f"Toggle #{k_i} (CLK=0)"))
+        return steps
+
+    # 4) SR Latch ailesi
+    if "S" in upper_map and "R" in upper_map:
+        sv, rv = upper_map["S"], upper_map["R"]
+        is_all_nand = all(g.gate_type == "NAND" for g in circuit.gates) and clk_v is None
+        if is_all_nand:
+            # Aktif-düşük S' R' NAND Latch
+            seq = [
+                ({sv: 1, rv: 0}, "Reset (S'=1, R'=0 → Q=0)"),
+                ({sv: 1, rv: 1}, "Bellek Tutma (1,1)"),
+                ({sv: 0, rv: 1}, "Set (S'=0, R'=1 → Q=1)"),
+                ({sv: 1, rv: 1}, "Bellek Tutma (1,1)"),
+            ]
+            return [({**_base(), **b}, n) for b, n in seq]
+        seq_nor = [
+            ({sv: 0, rv: 1}, "Reset (S=0, R=1 → Q=0)"),
+            ({sv: 0, rv: 0}, "Bellek Tutma (0,0)"),
+            ({sv: 1, rv: 0}, "Set (S=1, R=0 → Q=1)"),
+            ({sv: 0, rv: 0}, "Bellek Tutma (0,0)"),
+        ]
+        if clk_v:
+            out_s: List[Tuple[Dict[str, int], str]] = []
+            for b, n in seq_nor:
+                d_en = {**_base(), **b, clk_v: 1}
+                out_s.append((d_en, f"{n} ({clk_v}=1)"))
+            return out_s
+        return [({**_base(), **b}, n) for b, n in seq_nor]
+
+    # Genel geri beslemeli devre için örnek adımlar
+    total = min(8, 1 << min(4, len(ins)))
+    for idx in range(total):
+        b = {ins[i]: (idx >> (len(ins) - 1 - i)) & 1 for i in range(len(ins))}
+        steps.append((b, f"Test Adımı #{idx}"))
+    return steps
+
+
+def build_sequential_prelab_report(
+    circuit: SynthesizedCircuit,
+    step_results: Sequence[SequentialStepResult],
+) -> str:
+    """Ardışıl (Flip-Flop / Latch) devreler için Pre-Lab Kapı & Durum Geçiş Analizi üretir."""
+    lines: List[str] = []
+    lines.append("========================================================================")
+    lines.append(f"   PRE-LAB ARDIŞIL DEVRE & FLIP-FLOP ANALİZİ — {circuit.circuit_title or 'Ardışıl Devre'}")
+    lines.append("========================================================================")
+    lines.append(f"• Giriş Sinyalleri : {', '.join(circuit.input_names)}")
+    lines.append(f"• Çıkış Sinyalleri : {', '.join(circuit.output_names)}")
+    gate_summary = ", ".join(f"{cnt}× {gt}" for gt, cnt in sorted(circuit.gate_counts.items()))
+    lines.append(f"• Toplam Kapı      : {len(circuit.gates)} Kapı ({gate_summary}) — Geri Beslemeli (Sequential)")
+    lines.append("")
+
+    lines.append("1) KAPI DÜZEYİ BAĞLANTI VE GERİ BESLEME (FEEDBACK) DENKLEMLERİ:")
+    inv_drv = {drv: oname for oname, drv in circuit.output_drivers.items()}
+    gate_num_map = {g.gate_id: g.number for g in circuit.gates}
+    for g in circuit.gates:
+        ins_pretty = []
+        for x in g.inputs:
+            if x in inv_drv:
+                ins_pretty.append(f"{inv_drv[x]} (Kapı [{gate_num_map[x]}])" if x in gate_num_map else inv_drv[x])
+            elif x in gate_num_map:
+                ins_pretty.append(f"Kapı [{gate_num_map[x]}]")
+            else:
+                ins_pretty.append(x)
+        out_tag = f"  ★ ÇIKIŞ: {inv_drv[g.gate_id]}" if g.gate_id in inv_drv else ""
+        lines.append(f"   ● [{g.number}] {g.gate_id} = {g.gate_type}({', '.join(ins_pretty)})   [{g.ic_hint}]{out_tag}")
+    lines.append("")
+
+    lines.append("2) ADIM ADIM DURUM GEÇİŞ TABLOSU (ZAMAN SIRALI SİMÜLASYON):")
+    hdr_in = "  ".join(f"{v:>3}" for v in circuit.input_names)
+    hdr_out = "  ".join(f"{o:>3}" for o in circuit.output_names)
+    lines.append(f"   Adım | {hdr_in} || {hdr_out} | Açıklama / Durum")
+    lines.append("   " + "-" * (28 + 5 * (len(circuit.input_names) + len(circuit.output_names))))
+    for idx, sr in enumerate(step_results):
+        b_str = "  ".join(f"{sr.input_bits[v]:>3}" for v in circuit.input_names)
+        o_str = "  ".join(f"{sr.output_values[o]:>3}" for o in circuit.output_names)
+        lines.append(f"    #{idx:02d} | {b_str} || {o_str} | {sr.note}")
+    lines.append("")
+    lines.append("★ Pre-Lab Notu: Master-Slave mimarisinde CLK=1 iken Master mandalı girişi örnekler,")
+    lines.append("  CLK=0'a düştüğünde (düşen kenar) Slave mandalı yeni durumu Q ve Q' çıkışlarına aktarır.")
+    return "\n".join(lines)
+
+
+def build_sequential_latex_table(
+    circuit: SynthesizedCircuit,
+    step_results: Sequence[SequentialStepResult],
+    wrap_table_env: bool = False,
+) -> str:
+    """Ardışıl Flip-Flop adım adım simülasyon tablosunun hazır LaTeX tabular kodunu üretir."""
+    in_list = circuit.input_names
+    out_list = circuit.output_names
+    col_spec = "|c|" + "|".join(["c"] * len(in_list)) + "||" + "|".join(["c"] * len(out_list)) + "|l|"
+    hdr_cells = (
+        ["Adım"]
+        + [f"${_format_latex_ident(v)}$" for v in in_list]
+        + [f"${_format_latex_ident(o)}$" for o in out_list]
+        + ["Durum"]
+    )
+
+    tab_lines: List[str] = []
+    if wrap_table_env:
+        tab_lines.append("\\begin{table}[htbp]")
+        tab_lines.append("\\centering")
+
+    tab_lines.append(f"\\begin{{tabular}}{{{col_spec}}}")
+    tab_lines.append("\\hline")
+    tab_lines.append(" & ".join(hdr_cells) + " \\\\")
+    tab_lines.append("\\hline\\hline")
+
+    for idx, sr in enumerate(step_results):
+        bits = [str(sr.input_bits[v]) for v in in_list]
+        outs = [str(sr.output_values[o]) for o in out_list]
+        safe_note = (
+            sr.note.replace("_", "\\_")
+            .replace("&", "\\&")
+            .replace("#", "\\#")
+            .replace("—", "--")
+            .replace("→", "$\\rightarrow$")
+        )
+        row_cells = [str(idx)] + bits + outs + [safe_note]
+        tab_lines.append(" & ".join(row_cells) + " \\\\")
+
+    tab_lines.append("\\hline")
+    tab_lines.append("\\end{tabular}")
+
+    if wrap_table_env:
+        title_clean = (circuit.circuit_title or "Flip-Flop Simülasyon Tablosu").replace("&", "\\&").replace("_", "\\_")
+        tab_lines.append(f"\\caption{{{title_clean}}}")
+        tab_lines.append("\\label{tab:seq_sim_table}")
+        tab_lines.append("\\end{table}")
+
+    return "\n".join(tab_lines)
+
+
+# Hazır Laboratuvar Flip-Flop & Latch Şablonları (Figure 4 JK Master-Slave dahil!)
+SEQUENTIAL_TEMPLATES: Dict[str, Dict[str, object]] = {
+    "jk_ms_pr_cr": {
+        "title": "Master-Slave JK Flip-Flop (Pr & Cr — Figure 4)",
+        "inputs": ["Pr", "J", "CLK", "K", "Cr"],
+        "outputs": ["Q", "Q'"],
+        "input_modes": {"Pr": "switch", "J": "switch", "CLK": "push_button", "K": "switch", "Cr": "switch"},
+        "gates": [
+            {"id": "G1", "type": "NAND", "inputs": ["Q'", "J", "CLK"], "stage": 0},
+            {"id": "G2", "type": "NAND", "inputs": ["CLK", "K", "Q"], "stage": 0},
+            {"id": "G3", "type": "NAND", "inputs": ["Pr", "G1", "G4"], "stage": 1},
+            {"id": "G4", "type": "NAND", "inputs": ["G3", "G2", "Cr"], "stage": 1},
+            {"id": "G5", "type": "NAND", "inputs": ["CLK", "CLK"], "stage": 1},
+            {"id": "G6", "type": "NAND", "inputs": ["G3", "G5"], "stage": 2},
+            {"id": "G7", "type": "NAND", "inputs": ["G5", "G4"], "stage": 2},
+            {"id": "G8", "type": "NAND", "inputs": ["G6", "G9"], "stage": 3},
+            {"id": "G9", "type": "NAND", "inputs": ["G8", "G7"], "stage": 3},
+        ],
+        "output_drivers": {"Q": "G8", "Q'": "G9"},
+    },
+    "sr_nor_latch": {
+        "title": "SR Latch (NOR Kapılı Mandal)",
+        "inputs": ["R", "S"],
+        "outputs": ["Q", "Q'"],
+        "input_modes": {"R": "push_button", "S": "push_button"},
+        "gates": [
+            {"id": "G1", "type": "NOR", "inputs": ["R", "Q'"], "stage": 0},
+            {"id": "G2", "type": "NOR", "inputs": ["Q", "S"], "stage": 0},
+        ],
+        "output_drivers": {"Q": "G1", "Q'": "G2"},
+    },
+    "d_latch": {
+        "title": "Gated D Latch (EN Kontrol Girişli — 5× NAND)",
+        "inputs": ["D", "EN"],
+        "outputs": ["Q", "Q'"],
+        "input_modes": {"D": "switch", "EN": "push_button"},
+        "gates": [
+            {"id": "G1", "type": "NAND", "inputs": ["D", "D"], "stage": 0},
+            {"id": "G2", "type": "NAND", "inputs": ["D", "EN"], "stage": 1},
+            {"id": "G3", "type": "NAND", "inputs": ["EN", "G1"], "stage": 1},
+            {"id": "G4", "type": "NAND", "inputs": ["G2", "Q'"], "stage": 2},
+            {"id": "G5", "type": "NAND", "inputs": ["Q", "G3"], "stage": 2},
+        ],
+        "output_drivers": {"Q": "G4", "Q'": "G5"},
+    },
+    "d_ms_ff": {
+        "title": "Master-Slave D Flip-Flop (CLK & D)",
+        "inputs": ["CLK", "D"],
+        "outputs": ["Q", "Q'"],
+        "input_modes": {"CLK": "push_button", "D": "switch"},
+        "gates": [
+            {"id": "G1", "type": "NAND", "inputs": ["D", "D"], "stage": 0},
+            {"id": "G2", "type": "NAND", "inputs": ["CLK", "CLK"], "stage": 0},
+            {"id": "G3", "type": "NAND", "inputs": ["D", "CLK"], "stage": 1},
+            {"id": "G4", "type": "NAND", "inputs": ["CLK", "G1"], "stage": 1},
+            {"id": "G5", "type": "NAND", "inputs": ["G3", "G6"], "stage": 2},
+            {"id": "G6", "type": "NAND", "inputs": ["G5", "G4"], "stage": 2},
+            {"id": "G7", "type": "NAND", "inputs": ["G5", "G2"], "stage": 3},
+            {"id": "G8", "type": "NAND", "inputs": ["G2", "G6"], "stage": 3},
+            {"id": "G9", "type": "NAND", "inputs": ["G7", "Q'"], "stage": 4},
+            {"id": "G10", "type": "NAND", "inputs": ["Q", "G8"], "stage": 4},
+        ],
+        "output_drivers": {"Q": "G9", "Q'": "G10"},
+    },
+    "t_ff": {
+        "title": "Master-Slave T Flip-Flop (Cr, CLK, T)",
+        "inputs": ["Cr", "CLK", "T"],
+        "outputs": ["Q", "Q'"],
+        "input_modes": {"Cr": "switch", "CLK": "push_button", "T": "switch"},
+        "gates": [
+            {"id": "G1", "type": "NAND", "inputs": ["Q'", "T", "CLK"], "stage": 0},
+            {"id": "G2", "type": "NAND", "inputs": ["CLK", "T", "Q"], "stage": 0},
+            {"id": "G5", "type": "NAND", "inputs": ["CLK", "CLK"], "stage": 0},
+            {"id": "G3", "type": "NAND", "inputs": ["G1", "G4"], "stage": 1},
+            {"id": "G4", "type": "NAND", "inputs": ["G3", "G2", "Cr"], "stage": 1},
+            {"id": "G6", "type": "NAND", "inputs": ["G3", "G5"], "stage": 2},
+            {"id": "G7", "type": "NAND", "inputs": ["G5", "G4"], "stage": 2},
+            {"id": "G8", "type": "NAND", "inputs": ["G6", "G9"], "stage": 3},
+            {"id": "G9", "type": "NAND", "inputs": ["G8", "G7"], "stage": 3},
+        ],
+        "output_drivers": {"Q": "G8", "Q'": "G9"},
+    },
+}

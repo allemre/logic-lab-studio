@@ -69,10 +69,20 @@ from kmap_solver import KMapResult, solve_and_render_kmap
 from logic_engine import (
     ALL_GATE_TYPES,
     MAX_OUTPUTS,
+    SEQUENTIAL_TEMPLATES,
+    SequentialStepResult,
     SynthesizedCircuit,
+    build_circuit_from_netlist,
+    build_sequential_latex_table,
+    build_sequential_prelab_report,
     build_student_wiring_guide,
     build_truth_table_latex,
     evaluate_equations_to_table,
+    format_circuit_as_netlist_text,
+    generate_default_sequential_steps,
+    is_netlist_text,
+    parse_netlist_text,
+    simulate_sequential_timeline,
     synthesize_from_truth_table,
 )
 from pdf_exporter import render_prelab_summary_pages, save_lossless_highres_pdf
@@ -760,6 +770,14 @@ class LogicLabStudioWindow(QMainWindow):
         self.current_row: int = 5
         self.circuit: Optional[SynthesizedCircuit] = None
 
+        # Ardışıl (Flip-Flop / Latch / Geri Beslemeli Kapı Şeması) durum belleği
+        self.is_sequential_mode: bool = False
+        self.seq_steps: List[Tuple[Dict[str, int], str]] = []
+        self.seq_results: List[SequentialStepResult] = []
+        self.live_seq_override: bool = False
+        self.live_seq_bits: Dict[str, int] = {}
+        self.live_seq_signals: Dict[str, int] = {}
+
         self.active_tab: str = "schematic"
         self.active_kmap_output: str = "F"
         self.kmap_results: Dict[str, KMapResult] = {}
@@ -1006,7 +1024,7 @@ class LogicLabStudioWindow(QMainWindow):
         io_grid.addWidget(btn_apply_io, 0, 2, 2, 1)
         lay.addLayout(io_grid)
 
-        # Hızlı Şablon Kapsülleri
+        # Hızlı Kombinasyonel Şablon Kapsülleri
         tpl_row = QHBoxLayout()
         tpl_row.setSpacing(4)
         for lbl, mode in [
@@ -1022,18 +1040,40 @@ class LogicLabStudioWindow(QMainWindow):
             tpl_row.addWidget(b)
         lay.addLayout(tpl_row)
 
-        # 2. Denklem & Minterm Editörü
-        lay.addLayout(self._make_section_title("2", "Boolean Denklemi veya Minterm"))
-        hint_eq = QLabel("Örn: F1 = m(1,3,7)+d(2)  ;  F2 = A'B + CD  (12 çıkışa kadar)")
+        # Hızlı Ardışıl (Flip-Flop & Latch) Şablon Kapsülleri!
+        seq_lbl = QLabel("🔁 Hazır Flip-Flop & Latch Devreleri (veya Ctrl+V ile Şema SS Yapıştır):")
+        seq_lbl.setStyleSheet("color:#a5b4fc; font-size:8pt; font-weight:600;")
+        lay.addWidget(seq_lbl)
+
+        seq_tpl_row = QHBoxLayout()
+        seq_tpl_row.setSpacing(4)
+        for s_lbl, s_key in [
+            ("JK M-S (Fig 4)", "jk_ms_pr_cr"),
+            ("SR NOR", "sr_nor_latch"),
+            ("D Latch", "d_latch"),
+            ("D FF", "d_ms_ff"),
+            ("T FF", "t_ff"),
+        ]:
+            sb = QPushButton(s_lbl)
+            sb.setObjectName("BtnGhost")
+            sb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            sb.clicked.connect(lambda _=False, k=s_key: self._apply_sequential_template(k))
+            seq_tpl_row.addWidget(sb)
+        lay.addLayout(seq_tpl_row)
+
+        # 2. Denklem, Minterm veya Kapı Netlist Editörü
+        lay.addLayout(self._make_section_title("2", "Boolean Denklemi, Minterm veya Kapı Netlisti"))
+        hint_eq = QLabel("Örn: F = m(1,3,7)+d(2)  veya  Flip-Flop: G1 = NAND(Q', J, CLK) @0")
+        hint_eq.setWordWrap(True)
         hint_eq.setStyleSheet("color:#94a3b8; font-size:8pt;")
         lay.addWidget(hint_eq)
 
         self.eq_edit = QPlainTextEdit()
         self.eq_edit.setFont(QFont("Consolas", 9))
-        self.eq_edit.setFixedHeight(78)
+        self.eq_edit.setFixedHeight(86)
         lay.addWidget(self.eq_edit)
 
-        btn_synth_eq = QPushButton("⚡ Denklemlerden Tablo, K-Map ve Devre Üret")
+        btn_synth_eq = QPushButton("⚡ Denklem / Netlist'ten Tablo ve Devre Üret")
         btn_synth_eq.setObjectName("BtnBlue")
         btn_synth_eq.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_synth_eq.clicked.connect(self.apply_equation_input)
@@ -1158,9 +1198,9 @@ class LogicLabStudioWindow(QMainWindow):
         lay.setSpacing(8)
 
         hdr = QHBoxLayout()
-        lbl_t = QLabel("Doğruluk Tablosu (Truth Table)")
-        lbl_t.setStyleSheet("font-size: 10.5pt; font-weight: 700; color: #f8fafc;")
-        hdr.addWidget(lbl_t)
+        self.lbl_middle_title = QLabel("Doğruluk Tablosu (Truth Table)")
+        self.lbl_middle_title.setStyleSheet("font-size: 10.5pt; font-weight: 700; color: #f8fafc;")
+        hdr.addWidget(self.lbl_middle_title)
         hdr.addStretch()
 
         self.sel_count_lbl = QLabel("Seçili: 16/16")
@@ -1171,9 +1211,37 @@ class LogicLabStudioWindow(QMainWindow):
         hdr.addWidget(self.sel_count_lbl)
         lay.addLayout(hdr)
 
-        sub_hint = QLabel("• 'SS' hücresine tıkla: SS alınacak durumları seç/kaldır\n• Çıkış hücresine tıkla: 0 → 1 → X döndür")
-        sub_hint.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
-        lay.addWidget(sub_hint)
+        self.lbl_middle_hint = QLabel("• 'SS' hücresine tıkla: SS alınacak durumları seç/kaldır\n• Çıkış hücresine tıkla: 0 → 1 → X döndür")
+        self.lbl_middle_hint.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
+        lay.addWidget(self.lbl_middle_hint)
+
+        # Ardışıl (Flip-Flop) Moduna Özel Saat Darbesi & Adım Yönetimi Barı
+        self.seq_controls_bar = QWidget()
+        sc_lay = QHBoxLayout(self.seq_controls_bar)
+        sc_lay.setContentsMargins(0, 0, 0, 0)
+        sc_lay.setSpacing(5)
+
+        btn_clk_pulse = QPushButton("⚡ CLK Darbesi (0→1→0)")
+        btn_clk_pulse.setObjectName("BtnBlue")
+        btn_clk_pulse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_clk_pulse.setToolTip("Saat (CLK/EN) girişine tam bir yükselen + düşen kenar darbesi uygular ve Q çıkışını günceller.")
+        btn_clk_pulse.clicked.connect(self._pulse_clock_step)
+        sc_lay.addWidget(btn_clk_pulse, 1)
+
+        btn_add_step = QPushButton("➕ Adım Ekle")
+        btn_add_step.setObjectName("BtnGhost")
+        btn_add_step.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_add_step.clicked.connect(self._append_current_seq_step)
+        sc_lay.addWidget(btn_add_step)
+
+        btn_rst_seq = QPushButton("↺ Sıfırla")
+        btn_rst_seq.setObjectName("BtnGhost")
+        btn_rst_seq.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_rst_seq.clicked.connect(self._reset_seq_timeline)
+        sc_lay.addWidget(btn_rst_seq)
+
+        self.seq_controls_bar.setVisible(False)
+        lay.addWidget(self.seq_controls_bar)
 
         sel_row = QHBoxLayout()
         sel_row.setSpacing(5)
@@ -1498,7 +1566,168 @@ class LogicLabStudioWindow(QMainWindow):
         self.output_names = updated
         self.out_names_edit.setText(", ".join(self.output_names))
 
+    def _exit_sequential_mode(self) -> None:
+        self.is_sequential_mode = False
+        self.live_seq_override = False
+        self.seq_controls_bar.setVisible(False)
+        self.lbl_middle_title.setText("Doğruluk Tablosu (Truth Table)")
+        self.lbl_middle_hint.setText("• 'SS' hücresine tıkla: SS alınacak durumları seç/kaldır\n• Çıkış hücresine tıkla: 0 → 1 → X döndür")
+
+    def _apply_sequential_template(self, tpl_key: str) -> None:
+        tpl = SEQUENTIAL_TEMPLATES.get(tpl_key)
+        if not tpl:
+            return
+        circ = build_circuit_from_netlist(
+            inputs=tpl["inputs"],  # type: ignore[arg-type]
+            outputs=tpl["outputs"],  # type: ignore[arg-type]
+            gates_spec=tpl["gates"],  # type: ignore[arg-type]
+            output_drivers=tpl["output_drivers"],  # type: ignore[arg-type]
+            title=str(tpl.get("title", "Flip-Flop Devresi")),
+            force_sequential=True,
+        )
+        self._load_sequential_circuit(
+            circ,
+            ocr_steps=None,
+            input_modes_hint=tpl.get("input_modes"),  # type: ignore[arg-type]
+        )
+        self._switch_tab("schematic")
+        self._set_status(f"✓ {circ.circuit_title} yüklendi — CLK ve anahtarlarla canlı test edebilirsin!")
+
+    def _load_sequential_circuit(
+        self,
+        circ: SynthesizedCircuit,
+        ocr_steps: Optional[List[dict]] = None,
+        input_modes_hint: Optional[Dict[str, str]] = None,
+        sync_netlist_box: bool = True,
+    ) -> None:
+        self.is_sequential_mode = True
+        self.live_seq_override = False
+        self.circuit = circ
+        self.input_names = list(circ.input_names)
+        self.output_names = list(circ.output_names)
+
+        self.in_names_edit.setText(", ".join(self.input_names))
+        self.out_names_edit.setText(", ".join(self.output_names))
+        self.num_vars_combo.blockSignals(True)
+        self.num_vars_combo.setCurrentIndex(max(0, min(5, len(self.input_names) - 1)))
+        self.num_vars_combo.blockSignals(False)
+        self.num_outs_combo.blockSignals(True)
+        self.num_outs_combo.setCurrentIndex(max(0, min(MAX_OUTPUTS - 1, len(self.output_names) - 1)))
+        self.num_outs_combo.blockSignals(False)
+
+        # Varsayılan anahtar türleri: CLK/EN Push Button, diğerleri SPDT (veya şablon ipucu)
+        new_modes: Dict[str, str] = {}
+        for v in self.input_names:
+            if input_modes_hint and input_modes_hint.get(v) in ("switch", "push_button"):
+                new_modes[v] = input_modes_hint[v]
+            elif v.upper() in ("CLK", "CLOCK", "CP", "EN"):
+                new_modes[v] = "push_button"
+            else:
+                new_modes[v] = "switch"
+        self.input_modes = new_modes
+        self._rebuild_input_mode_pills()
+
+        # Kullanılan kapı kapsüllerini görsel olarak işaretle
+        used_gt = set(circ.gate_counts.keys())
+        for gname, btn in self.gate_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(gname in used_gt)
+            btn._refresh_label()
+            btn.blockSignals(False)
+
+        if sync_netlist_box:
+            self.eq_edit.setPlainText(format_circuit_as_netlist_text(circ))
+
+        self.seq_steps = generate_default_sequential_steps(circ, ocr_steps=ocr_steps)
+        self.seq_results = simulate_sequential_timeline(circ, self.seq_steps)
+        self.selected_rows = set(range(len(self.seq_results)))
+        self.current_row = min(3, max(0, len(self.seq_results) - 1))
+        if self.seq_results:
+            sr0 = self.seq_results[self.current_row]
+            self.live_seq_bits = dict(sr0.input_bits)
+            self.live_seq_signals = dict(sr0.signal_values)
+
+        self.seq_controls_bar.setVisible(True)
+        self.lbl_middle_title.setText("🔁 Flip-Flop Adım Tablosu (Zaman Sıralı)")
+        self.lbl_middle_hint.setText(
+            "• Giriş hücresine tıkla: 0↔1 değiştir (tüm adımlar güncellenir)\n"
+            "• Şemada anahtarlara tıkla veya ⚡ CLK Darbesi ver!"
+        )
+
+        title_str = circ.circuit_title or "Ardışıl Flip-Flop / Latch Devresi"
+        map_str = "  ;  ".join(f"{k} = {v}" for k, v in circ.minimized_equations.items())
+        self.lbl_sop_eq.setText(f"Ardışıl Devre:  {title_str}")
+        self.lbl_mapped_eq.setText(f"Çıkış Mandalları:  {map_str[:145]}")
+        self._update_bom_label()
+        self._rebuild_kmap_output_pills()
+        self._rebuild_table_widget()
+        self._update_prelab_and_guide_browsers()
+        self.render_current_state()
+        self._render_active_kmap()
+
+    def _recompute_seq_timeline(self, select_row: Optional[int] = None) -> None:
+        if self.circuit is None or not self.is_sequential_mode:
+            return
+        self.seq_results = simulate_sequential_timeline(self.circuit, self.seq_steps)
+        self.selected_rows = {r for r in self.selected_rows if r < len(self.seq_results)}
+        if not self.selected_rows and self.seq_results:
+            self.selected_rows = set(range(len(self.seq_results)))
+        if select_row is not None:
+            self.current_row = max(0, min(select_row, len(self.seq_results) - 1))
+        else:
+            self.current_row = max(0, min(self.current_row, len(self.seq_results) - 1))
+        self.live_seq_override = False
+        if self.seq_results:
+            sr = self.seq_results[self.current_row]
+            self.live_seq_bits = dict(sr.input_bits)
+            self.live_seq_signals = dict(sr.signal_values)
+        self._refresh_table_rows()
+        self._update_prelab_and_guide_browsers()
+        self.render_current_state()
+
+    def _pulse_clock_step(self) -> None:
+        if self.circuit is None or not self.is_sequential_mode:
+            return
+        clk_v = next(
+            (v for v in self.input_names if v.upper() in ("CLK", "CLOCK", "CP", "C", "EN", "E")),
+            self.input_names[0],
+        )
+        base_bits = dict(self.live_seq_bits) if self.live_seq_bits else {v: 0 for v in self.input_names}
+        hi_bits = dict(base_bits)
+        hi_bits[clk_v] = 1
+        lo_bits = dict(base_bits)
+        lo_bits[clk_v] = 0
+        in_desc = ", ".join(f"{k}={v}" for k, v in base_bits.items() if k != clk_v)
+        self.seq_steps.append((hi_bits, f"Darbe ↑ ({clk_v}=1 | {in_desc})"))
+        self.seq_steps.append((lo_bits, f"Darbe ↓ ({clk_v}=0 | Çıkış Aktarımı)"))
+        new_last = len(self.seq_steps) - 1
+        self.selected_rows.update({new_last - 1, new_last})
+        self._recompute_seq_timeline(select_row=new_last)
+        sr_end = self.seq_results[-1]
+        out_str = ", ".join(f"{k}={v}" for k, v in sr_end.output_values.items())
+        self._set_status(f"⚡ {clk_v} darbesi (0→1→0) uygulandı → {out_str}")
+
+    def _append_current_seq_step(self) -> None:
+        if self.circuit is None or not self.is_sequential_mode:
+            return
+        cur_bits = dict(self.live_seq_bits) if self.live_seq_bits else {v: 0 for v in self.input_names}
+        desc = "Canlı Durum (" + ", ".join(f"{k}={v}" for k, v in cur_bits.items()) + ")"
+        self.seq_steps.append((cur_bits, desc))
+        new_idx = len(self.seq_steps) - 1
+        self.selected_rows.add(new_idx)
+        self._recompute_seq_timeline(select_row=new_idx)
+        self._set_status(f"✓ Adım #{new_idx:02d} tabloya eklendi!")
+
+    def _reset_seq_timeline(self) -> None:
+        if self.circuit is None or not self.is_sequential_mode:
+            return
+        self.seq_steps = generate_default_sequential_steps(self.circuit)
+        self.selected_rows = set(range(len(self.seq_steps)))
+        self._recompute_seq_timeline(select_row=0)
+        self._set_status("↺ Flip-Flop simülasyon adımları baştan sıfırlandı!")
+
     def _on_num_vars_changed(self, _idx: int = 0) -> None:
+        self._exit_sequential_mode()
         n = self.num_vars_combo.currentIndex() + 1
         default_vars = ["A", "B", "C", "D", "E", "F"][:n]
         self.input_names = default_vars
@@ -1509,6 +1738,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.resynthesize_and_render(sync_eq_box=True)
 
     def _on_num_outs_changed(self, _idx: int = 0) -> None:
+        self._exit_sequential_mode()
         target_cnt = self.num_outs_combo.currentIndex() + 1
         num_rows = 1 << len(self.input_names)
         prefix = "Y" if "F" in self.input_names else "F"
@@ -1547,6 +1777,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.resynthesize_and_render(sync_eq_box=True)
 
     def _apply_io_names(self) -> None:
+        self._exit_sequential_mode()
         raw_in = [x.strip() for x in self.in_names_edit.text().replace(";", ",").split(",") if x.strip()]
         if not (1 <= len(raw_in) <= 6):
             QMessageBox.warning(self, "Giriş Sayısı", "En az 1, en fazla 6 giriş değişkeni (maks. 64 durum) girebilirsiniz.")
@@ -1594,6 +1825,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.resynthesize_and_render(sync_eq_box=True)
 
     def _apply_quick_template(self, mode: str) -> None:
+        self._exit_sequential_mode()
         if mode == "single":
             self.input_names = ["A", "B", "C", "D"]
             self.output_names = ["F"]
@@ -1650,23 +1882,32 @@ class LogicLabStudioWindow(QMainWindow):
 
     def _rebuild_table_widget(self) -> None:
         self._updating_table = True
-        headers = ["SS", "#"] + list(self.input_names) + [f"● {o}" for o in self.output_names]
+        if self.is_sequential_mode:
+            headers = ["SS", "#"] + list(self.input_names) + [f"● {o}" for o in self.output_names] + ["Durum"]
+        else:
+            headers = ["SS", "#"] + list(self.input_names) + [f"● {o}" for o in self.output_names]
         self.table.setColumnCount(len(headers))
         self.table.setHorizontalHeaderLabels(headers)
 
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 34)
-        self.table.setColumnWidth(1, 36)
+        self.table.setColumnWidth(0, 32)
+        self.table.setColumnWidth(1, 34)
 
-        many_cols = len(headers) > 9
-        for c in range(2, len(headers)):
-            if many_cols:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
-                self.table.setColumnWidth(c, 44 if c >= 2 + len(self.input_names) else 34)
-            else:
-                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+        if self.is_sequential_mode:
+            for c in range(2, len(headers) - 1):
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Fixed)
+                self.table.setColumnWidth(c, 34)
+            hdr.setSectionResizeMode(len(headers) - 1, QHeaderView.ResizeMode.Stretch)
+        else:
+            many_cols = len(headers) > 9
+            for c in range(2, len(headers)):
+                if many_cols:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+                    self.table.setColumnWidth(c, 44 if c >= 2 + len(self.input_names) else 34)
+                else:
+                    hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
 
         self._updating_table = False
         self._refresh_table_rows()
@@ -1674,11 +1915,61 @@ class LogicLabStudioWindow(QMainWindow):
     def _refresh_table_rows(self) -> None:
         self._updating_table = True
         num_vars = len(self.input_names)
-        num_rows = 1 << num_vars
-        self.table.setRowCount(num_rows)
-
         f_bold = QFont("Consolas", 10, QFont.Weight.Bold)
         f_reg = QFont("Consolas", 10)
+        f_note = QFont("Segoe UI", 8)
+
+        if self.is_sequential_mode:
+            num_rows = len(self.seq_results)
+            self.table.setRowCount(num_rows)
+            for r, sr in enumerate(self.seq_results):
+                is_sel = r in self.selected_rows
+                chk_item = QTableWidgetItem("☑" if is_sel else "☐")
+                chk_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                chk_item.setForeground(QColor("#60a5fa" if is_sel else "#64748b"))
+                chk_item.setFont(f_bold)
+                self.table.setItem(r, 0, chk_item)
+
+                idx_item = QTableWidgetItem(f"{r:02d}")
+                idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                idx_item.setForeground(QColor("#94a3b8"))
+                idx_item.setFont(f_reg)
+                self.table.setItem(r, 1, idx_item)
+
+                for i, vname in enumerate(self.input_names):
+                    b_val = sr.input_bits.get(vname, 0)
+                    b_item = QTableWidgetItem(str(b_val))
+                    b_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    b_item.setForeground(QColor("#38bdf8" if b_val == 1 else "#64748b"))
+                    b_item.setFont(f_bold if b_val == 1 else f_reg)
+                    self.table.setItem(r, 2 + i, b_item)
+
+                for o_i, oname in enumerate(self.output_names):
+                    oval = str(sr.output_values.get(oname, 0))
+                    o_item = QTableWidgetItem(oval)
+                    o_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    o_item.setFont(f_bold)
+                    if oval == "1":
+                        o_item.setForeground(QColor("#34d399"))
+                        o_item.setBackground(QColor(16, 185, 129, 36))
+                    else:
+                        o_item.setForeground(QColor("#94a3b8"))
+                    self.table.setItem(r, 2 + num_vars + o_i, o_item)
+
+                note_item = QTableWidgetItem(sr.note)
+                note_item.setForeground(QColor("#cbd5e1"))
+                note_item.setFont(f_note)
+                note_item.setToolTip(sr.note)
+                self.table.setItem(r, 2 + num_vars + len(self.output_names), note_item)
+
+            if 0 <= self.current_row < num_rows:
+                self.table.selectRow(self.current_row)
+            self.sel_count_lbl.setText(f"Seçili: {len(self.selected_rows)}/{num_rows}")
+            self._updating_table = False
+            return
+
+        num_rows = 1 << num_vars
+        self.table.setRowCount(num_rows)
 
         for r in range(num_rows):
             is_sel = r in self.selected_rows
@@ -1732,7 +2023,26 @@ class LogicLabStudioWindow(QMainWindow):
             else:
                 self.selected_rows.add(row)
             self._refresh_table_rows()
-        elif col >= 2 + num_in:
+            return
+
+        if self.is_sequential_mode:
+            if 2 <= col < 2 + num_in and 0 <= row < len(self.seq_steps):
+                vname = self.input_names[col - 2]
+                cur_bits, cur_note = self.seq_steps[row]
+                updated_bits = dict(cur_bits)
+                updated_bits[vname] = 1 - updated_bits.get(vname, 0)
+                self.seq_steps[row] = (updated_bits, cur_note)
+                self._recompute_seq_timeline(select_row=row)
+            elif 0 <= row < len(self.seq_results):
+                self.current_row = row
+                self.live_seq_override = False
+                sr = self.seq_results[row]
+                self.live_seq_bits = dict(sr.input_bits)
+                self.live_seq_signals = dict(sr.signal_values)
+                self.render_current_state()
+            return
+
+        if col >= 2 + num_in:
             out_idx = col - (2 + num_in)
             if 0 <= out_idx < len(self.output_names):
                 oname = self.output_names[out_idx]
@@ -1748,9 +2058,29 @@ class LogicLabStudioWindow(QMainWindow):
             return
         if current_row != self.current_row:
             self.current_row = current_row
+            if self.is_sequential_mode and 0 <= current_row < len(self.seq_results):
+                self.live_seq_override = False
+                sr = self.seq_results[current_row]
+                self.live_seq_bits = dict(sr.input_bits)
+                self.live_seq_signals = dict(sr.signal_values)
             self.render_current_state()
 
     def _select_rows_preset(self, mode: str) -> None:
+        if self.is_sequential_mode:
+            num_rows = len(self.seq_results)
+            if mode == "all":
+                self.selected_rows = set(range(num_rows))
+            elif mode == "none":
+                self.selected_rows = set()
+            elif mode == "ones":
+                first_out = self.output_names[0] if self.output_names else "Q"
+                self.selected_rows = {
+                    r for r, sr in enumerate(self.seq_results)
+                    if sr.output_values.get(first_out, 0) == 1
+                }
+            self._refresh_table_rows()
+            return
+
         num_rows = 1 << len(self.input_names)
         if mode == "all":
             self.selected_rows = set(range(num_rows))
@@ -1769,10 +2099,22 @@ class LogicLabStudioWindow(QMainWindow):
             btn.setChecked(gname in gate_set)
             btn._refresh_label()
             btn.blockSignals(False)
-        self.resynthesize_and_render()
+        if not self.is_sequential_mode:
+            self.resynthesize_and_render()
 
     def apply_equation_input(self) -> None:
         raw = self.eq_edit.toPlainText().strip()
+        if is_netlist_text(raw):
+            try:
+                circ = parse_netlist_text(raw)
+            except Exception as exc:
+                QMessageBox.critical(self, "Kapı Netlist Hatası", str(exc))
+                return
+            self._load_sequential_circuit(circ, sync_netlist_box=False)
+            self._set_status(f"✓ Kapı netlistinden '{circ.circuit_title}' devresi kuruldu!")
+            return
+
+        self._exit_sequential_mode()
         in_names = [x.strip() for x in self.in_names_edit.text().replace(";", ",").split(",") if x.strip()]
         if not (1 <= len(in_names) <= 6):
             QMessageBox.warning(self, "Giriş Değişkenleri", "Lütfen 1 ile 6 arasında giriş değişkeni belirtin.")
@@ -1899,6 +2241,11 @@ class LogicLabStudioWindow(QMainWindow):
         )
 
     def resynthesize_and_render(self, sync_eq_box: bool = False) -> None:
+        if self.is_sequential_mode and self.circuit is not None:
+            self._update_bom_label()
+            self._update_prelab_and_guide_browsers()
+            self.render_current_state()
+            return
         allowed = [g for g, btn in self.gate_buttons.items() if btn.isChecked()]
         max_fi = 2 if self.sw_two_input.isChecked() else None
         try:
@@ -1974,6 +2321,17 @@ class LogicLabStudioWindow(QMainWindow):
         self._render_active_kmap()
 
     def _render_active_kmap(self) -> None:
+        if self.is_sequential_mode:
+            self.kmap_pil_image = None
+            self.kmap_cell_hitboxes = {}
+            self.kmap_canvas._placeholder = (
+                "🔁 Ardışıl Devre / Flip-Flop Modu Aktif\n\n"
+                "Flip-Flop ve Latch devrelerinde çıkış Q(t+1), önceki bellek durumuna Q(t) ve saat kenarına (CLK) bağlıdır.\n"
+                "Adım adım durum geçiş tablosu ve kapı analizi için '📝 Pre-Lab Çözüm' veya '🔌 SimulIDE Devre Şeması' sekmesini kullanın."
+            )
+            self.kmap_canvas.set_pil_image(None)
+            return
+        self.kmap_canvas._placeholder = "Karnaugh Haritası Hazırlanıyor..."
         km = self.kmap_results.get(self.active_kmap_output)
         if km is None and self.output_names:
             km = self.kmap_results.get(self.output_names[0])
@@ -1984,6 +2342,8 @@ class LogicLabStudioWindow(QMainWindow):
         self.kmap_canvas.set_pil_image(km.image)
 
     def _hit_test_kmap(self, lx: float, ly: float) -> Optional[int]:
+        if self.is_sequential_mode:
+            return None
         for m_idx, (x0, y0, x1, y1) in self.kmap_cell_hitboxes.items():
             if x0 <= lx <= x1 and y0 <= ly <= y1:
                 return m_idx
@@ -2012,12 +2372,16 @@ class LogicLabStudioWindow(QMainWindow):
         self.resynthesize_and_render(sync_eq_box=True)
 
     def _fill_active_kmap(self, val: str) -> None:
+        if self.is_sequential_mode:
+            return
         num_rows = 1 << len(self.input_names)
         self.table_outputs[self.active_kmap_output] = [val] * num_rows
         self._refresh_table_rows()
         self.resynthesize_and_render(sync_eq_box=True)
 
     def _build_full_prelab_report(self) -> str:
+        if self.is_sequential_mode and self.circuit is not None:
+            return build_sequential_prelab_report(self.circuit, self.seq_results)
         sections = [km.prelab_text for oname in self.output_names if (km := self.kmap_results.get(oname))]
         return "\n\n\n".join(sections)
 
@@ -2033,18 +2397,25 @@ class LogicLabStudioWindow(QMainWindow):
             input_modes=opts.input_modes,
         )
         self._raw_prelab_text = self._build_full_prelab_report()
-        self._raw_latex_text = build_truth_table_latex(
-            self.input_names,
-            self.output_names,
-            self.table_outputs,
-            minimized_equations=self.circuit.minimized_equations,
-            wrap_table_env=True,
-        )
+        if self.is_sequential_mode:
+            self._raw_latex_text = build_sequential_latex_table(
+                self.circuit,
+                self.seq_results,
+                wrap_table_env=True,
+            )
+        else:
+            self._raw_latex_text = build_truth_table_latex(
+                self.input_names,
+                self.output_names,
+                self.table_outputs,
+                minimized_equations=self.circuit.minimized_equations,
+                wrap_table_env=True,
+            )
 
         combined_prelab_and_latex = (
             self._raw_prelab_text
             + "\n\n========================================================================\n"
-            + "   PRE-LAB & RAPOR İÇİN HAZIR LaTeX DOĞRULUK TABLOSU (tabular)\n"
+            + "   PRE-LAB & RAPOR İÇİN HAZIR LaTeX TABLOSU (tabular)\n"
             + "========================================================================\n"
             + self._raw_latex_text
         )
@@ -2052,16 +2423,19 @@ class LogicLabStudioWindow(QMainWindow):
         self.guide_browser.setHtml(_format_rich_report_html(self._raw_guide_text, "#10b981"))
 
     def _copy_latex_table(self, wrap_env: bool = False) -> None:
-        eqs = self.circuit.minimized_equations if self.circuit else None
-        ltx = build_truth_table_latex(
-            self.input_names,
-            self.output_names,
-            self.table_outputs,
-            minimized_equations=eqs,
-            wrap_table_env=wrap_env,
-        )
+        if self.is_sequential_mode and self.circuit is not None:
+            ltx = build_sequential_latex_table(self.circuit, self.seq_results, wrap_table_env=wrap_env)
+        else:
+            eqs = self.circuit.minimized_equations if self.circuit else None
+            ltx = build_truth_table_latex(
+                self.input_names,
+                self.output_names,
+                self.table_outputs,
+                minimized_equations=eqs,
+                wrap_table_env=wrap_env,
+            )
         QApplication.clipboard().setText(ltx)
-        kind_str = "Tam LaTeX table + denklem" if wrap_env else "LaTeX tabular"
+        kind_str = "Tam LaTeX table" if wrap_env else "LaTeX tabular"
         self._set_status(f"✓ {kind_str} kodu panoya kopyalandı!")
 
     def _copy_prelab_derivation(self) -> None:
@@ -2078,14 +2452,44 @@ class LogicLabStudioWindow(QMainWindow):
     # SIMULIDE CANLI ŞEMA ÇİZİMİ VE ANAHTAR ETKİLEŞİMİ
     # ==========================================================================
 
+    def _render_state_for_index(self, row_idx: int, scale: float) -> Tuple[Image.Image, Dict[str, Tuple[int, int, int, int]]]:
+        assert self.circuit is not None
+        opts = self._get_render_options()
+        if self.is_sequential_mode:
+            if self.live_seq_override and row_idx == self.current_row and self.live_seq_signals:
+                res = render_circuit_state(
+                    self.circuit,
+                    row_idx,
+                    opts,
+                    output_scale=scale,
+                    explicit_input_bits=self.live_seq_bits,
+                    explicit_signals=self.live_seq_signals,
+                    step_label="Canlı Durum",
+                )
+                return res.image, res.switch_hitboxes
+            if 0 <= row_idx < len(self.seq_results):
+                sr = self.seq_results[row_idx]
+                res = render_circuit_state(
+                    self.circuit,
+                    row_idx,
+                    opts,
+                    output_scale=scale,
+                    explicit_input_bits=sr.input_bits,
+                    explicit_signals=sr.signal_values,
+                    step_label=f"Adım #{row_idx:02d} — {sr.note}",
+                )
+                return res.image, res.switch_hitboxes
+        res = render_circuit_state(self.circuit, row_idx, opts, output_scale=scale)
+        return res.image, res.switch_hitboxes
+
     def render_current_state(self) -> None:
         if self.circuit is None:
             return
         self._update_prelab_and_guide_browsers()
-        res = render_circuit_state(self.circuit, self.current_row, self._get_render_options(), output_scale=1.5)
-        self.current_pil_image = res.image
-        self.current_hitboxes = res.switch_hitboxes
-        self.schematic_canvas.set_pil_image(res.image)
+        img, hitboxes = self._render_state_for_index(self.current_row, 1.5)
+        self.current_pil_image = img
+        self.current_hitboxes = hitboxes
+        self.schematic_canvas.set_pil_image(img)
 
     def _on_schematic_clicked(self, lx: float, ly: float) -> None:
         if self.circuit is None:
@@ -2094,12 +2498,26 @@ class LogicLabStudioWindow(QMainWindow):
         for idx, vname in enumerate(self.input_names):
             box = self.current_hitboxes.get(vname)
             if box and box[0] <= lx <= box[2] and box[1] <= ly <= box[3]:
-                bit_pos = num_in - 1 - idx
-                self.current_row ^= (1 << bit_pos)
-                self._updating_table = True
-                self.table.selectRow(self.current_row)
-                self._updating_table = False
-                self.render_current_state()
+                if self.is_sequential_mode:
+                    if not self.live_seq_bits:
+                        self.live_seq_bits = {v: 0 for v in self.input_names}
+                    self.live_seq_bits[vname] = 1 - self.live_seq_bits.get(vname, 0)
+                    new_sig, new_out = self.circuit.evaluate_state(
+                        self.live_seq_bits,
+                        prev_signals=self.live_seq_signals or None,
+                    )
+                    self.live_seq_signals = new_sig
+                    self.live_seq_override = True
+                    self.render_current_state()
+                    out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
+                    self._set_status(f"🔁 {vname}={self.live_seq_bits[vname]}  →  {out_txt}")
+                else:
+                    bit_pos = num_in - 1 - idx
+                    self.current_row ^= (1 << bit_pos)
+                    self._updating_table = True
+                    self.table.selectRow(self.current_row)
+                    self._updating_table = False
+                    self.render_current_state()
                 break
 
     def _on_schematic_right_clicked(self, lx: float, ly: float) -> None:
@@ -2112,8 +2530,15 @@ class LogicLabStudioWindow(QMainWindow):
                 break
 
     def _step_state(self, delta: int, absolute: bool = False) -> None:
-        num_rows = 1 << len(self.input_names)
+        num_rows = len(self.seq_results) if self.is_sequential_mode else (1 << len(self.input_names))
+        if num_rows <= 0:
+            return
         self.current_row = delta if absolute else ((self.current_row + delta) % num_rows)
+        if self.is_sequential_mode and 0 <= self.current_row < len(self.seq_results):
+            self.live_seq_override = False
+            sr = self.seq_results[self.current_row]
+            self.live_seq_bits = dict(sr.input_bits)
+            self.live_seq_signals = dict(sr.signal_values)
         self._updating_table = True
         self.table.selectRow(self.current_row)
         self._updating_table = False
@@ -2203,6 +2628,36 @@ class LogicLabStudioWindow(QMainWindow):
             QMessageBox.warning(self, "SS Okuma Sonucu", err or "Görsel çözümlenemedi.")
             return
 
+        # A) GÖRSELDE FLIP-FLOP / LATCH VEYA KAPI ŞEMASI (NETLIST) VARSA DOĞRUDAN ARDIŞIL SİMÜLASYONA AL!
+        gates_list = parsed.get("gates")
+        if isinstance(gates_list, list) and len(gates_list) >= 1:
+            seq_ins = [str(x).strip() for x in (parsed.get("inputs") or []) if str(x).strip()] or ["J", "K", "CLK"]
+            seq_outs = [str(x).strip() for x in (parsed.get("outputs") or []) if str(x).strip()] or ["Q", "Q'"]
+            out_drvs = parsed.get("output_drivers") if isinstance(parsed.get("output_drivers"), dict) else {}
+            title_str = str(parsed.get("title") or parsed.get("summary") or "Görselden Okunan Flip-Flop / Kapı Devresi")
+            try:
+                circ = build_circuit_from_netlist(
+                    inputs=seq_ins,
+                    outputs=seq_outs,
+                    gates_spec=gates_list,
+                    output_drivers=out_drvs,  # type: ignore[arg-type]
+                    title=title_str,
+                    force_sequential=(str(parsed.get("circuit_mode", "")).lower() == "sequential" or None),
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "Şema Çözümleme Hatası", f"Kapı şeması okunurken hata oluştu: {exc}")
+                return
+
+            ocr_steps = parsed.get("test_sequence") if isinstance(parsed.get("test_sequence"), list) else None
+            modes_hint = parsed.get("input_modes") if isinstance(parsed.get("input_modes"), dict) else None
+            self._load_sequential_circuit(circ, ocr_steps=ocr_steps, input_modes_hint=modes_hint)
+            self._switch_tab("schematic")
+            summary = str(parsed.get("summary", title_str))[:46]
+            self._set_status(f"✓ Flip-Flop / Şema tanındı: {summary}")
+            return
+
+        # B) KOMBİNASYONEL MOD (TRUTH TABLE / K-MAP / DENKLEM)
+        self._exit_sequential_mode()
         in_vars = [str(x).strip() for x in (parsed.get("inputs") or []) if str(x).strip()][:6] or ["A", "B", "C"]
         out_vars = [str(x).strip() for x in (parsed.get("outputs") or []) if str(x).strip()][:MAX_OUTPUTS] or ["F"]
 
@@ -2266,13 +2721,14 @@ class LogicLabStudioWindow(QMainWindow):
     def copy_current_ss_to_clipboard(self) -> None:
         if self.circuit is None:
             return
-        hi_img = render_circuit_state(
-            self.circuit, self.current_row, self._get_render_options(), output_scale=HI_DPI_EXPORT_SCALE
-        ).image
+        hi_img, _ = self._render_state_for_index(self.current_row, HI_DPI_EXPORT_SCALE)
         QApplication.clipboard().setImage(pil_to_qimage(hi_img))
         self._set_status(f"✓ Durum #{self.current_row:02d} yüksek çözünürlüklü olarak panoya kopyalandı!")
 
     def copy_current_kmap_to_clipboard(self) -> None:
+        if self.is_sequential_mode:
+            QMessageBox.information(self, "Ardışıl Devre Modu", "Flip-Flop modunda K-Map yerine Şema SS veya LaTeX Adım Tablosu kopyalayabilirsiniz.")
+            return
         hi_km = solve_and_render_kmap(
             self.input_names,
             self.active_kmap_output,
@@ -2372,13 +2828,15 @@ class LogicLabStudioWindow(QMainWindow):
 
         opts = self._get_render_options()
         circuit_snap = self.circuit
+        is_seq_snap = self.is_sequential_mode
+        seq_res_snap = list(self.seq_results)
         table_snap = {k: list(v) for k, v in self.table_outputs.items()}
         prelab_snap = self._raw_prelab_text
         guide_snap = self._raw_guide_text
         latex_snap = getattr(self, "_raw_latex_text", "")
 
         self.btn_export_zip.setEnabled(False)
-        self.btn_export_zip.setText("⏳ 300-DPI SS'ler, K-Map'ler ve PDF Üretiliyor...")
+        self.btn_export_zip.setText("⏳ 300-DPI SS'ler, Rapor ve PDF Üretiliyor...")
 
         def worker():
             try:
@@ -2387,16 +2845,17 @@ class LogicLabStudioWindow(QMainWindow):
                 pdf_pages: List[Tuple[str, Image.Image]] = []
                 num_in = len(circuit_snap.input_names)
 
-                # 1) Tüm çıkışların 300-DPI Karnaugh Haritaları
-                for oname in circuit_snap.output_names:
-                    hi_km = solve_and_render_kmap(
-                        circuit_snap.input_names, oname, table_snap[oname], output_scale=HI_DPI_EXPORT_SCALE
-                    )
-                    safe_o = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in oname)
-                    kp = out_folder / f"KMap_{safe_o}.png"
-                    hi_km.image.save(kp, format="PNG")
-                    saved_files.append(kp)
-                    pdf_pages.append((f"Karnaugh Map - {oname}", hi_km.image))
+                # 1) Kombinasyonel modda tüm çıkışların 300-DPI Karnaugh Haritaları
+                if not is_seq_snap:
+                    for oname in circuit_snap.output_names:
+                        hi_km = solve_and_render_kmap(
+                            circuit_snap.input_names, oname, table_snap[oname], output_scale=HI_DPI_EXPORT_SCALE
+                        )
+                        safe_o = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in oname)
+                        kp = out_folder / f"KMap_{safe_o}.png"
+                        hi_km.image.save(kp, format="PNG")
+                        saved_files.append(kp)
+                        pdf_pages.append((f"Karnaugh Map - {oname}", hi_km.image))
 
                 # 2) Pre-Lab ve Kurulum Özeti Görsel Rapor Sayfaları
                 pdf_pages.extend(
@@ -2407,22 +2866,43 @@ class LogicLabStudioWindow(QMainWindow):
                     )
                 )
 
-                # 3) Seçili her satırın 300-DPI SimulIDE simülasyon SS'i
+                # 3) Seçili her satırın / adımın 300-DPI SimulIDE simülasyon SS'i
                 for r in rows:
-                    res = render_circuit_state(circuit_snap, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
-                    bits_str = format(r, f"0{num_in}b")
-                    _, ovals = circuit_snap.evaluate_state(
-                        {circuit_snap.input_names[i]: (r >> (num_in - 1 - i)) & 1 for i in range(num_in)}
+                    if is_seq_snap and 0 <= r < len(seq_res_snap):
+                        sr = seq_res_snap[r]
+                        res = render_circuit_state(
+                            circuit_snap,
+                            r,
+                            opts,
+                            output_scale=HI_DPI_EXPORT_SCALE,
+                            explicit_input_bits=sr.input_bits,
+                            explicit_signals=sr.signal_values,
+                            step_label=f"Adım #{r:02d} — {sr.note}",
+                        )
+                        bits_str = "".join(str(sr.input_bits.get(v, 0)) for v in circuit_snap.input_names)
+                        ovals = sr.output_values
+                        prefix_lbl = "Adim"
+                        page_lbl = f"Seq Step #{r:02d} ({bits_str}) - {sr.note}"
+                    else:
+                        res = render_circuit_state(circuit_snap, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
+                        bits_str = format(r, f"0{num_in}b")
+                        _, ovals = circuit_snap.evaluate_state(
+                            {circuit_snap.input_names[i]: (r >> (num_in - 1 - i)) & 1 for i in range(num_in)}
+                        )
+                        prefix_lbl = "Durum"
+                        page_lbl = f"State #{r:02d} ({bits_str})"
+
+                    out_tag = "_".join(
+                        f"{k.replace(chr(39), 'n')}{v}" for k, v in list(ovals.items())[:4]
                     )
-                    out_tag = "_".join(f"{k}{v}" for k, v in list(ovals.items())[:4])
                     if len(ovals) > 4:
                         out_tag += f"_+{len(ovals) - 4}out"
-                    fname = f"Durum_{r:02d}_{bits_str}_{out_tag}.png"
+                    fname = f"{prefix_lbl}_{r:02d}_{bits_str}_{out_tag}.png"
                     fpath = out_folder / fname
                     res.image.save(fpath, format="PNG")
                     rendered_imgs.append(res.image)
                     saved_files.append(fpath)
-                    pdf_pages.append((f"State #{r:02d} ({bits_str})", res.image))
+                    pdf_pages.append((page_lbl, res.image))
 
                 # 4) 4K Özet Paftası + Kayıpsız 300-DPI PDF Raporu
                 sheet = create_contact_sheet(rendered_imgs, cols=2 if len(rendered_imgs) > 1 else 1)
@@ -2501,14 +2981,15 @@ class LogicLabStudioWindow(QMainWindow):
         opts = self._get_render_options()
         pages: List[Tuple[str, Image.Image]] = []
 
-        # 1) Tüm çıkışların 300-DPI K-Map sayfaları
-        for oname in self.output_names:
-            hi_km = solve_and_render_kmap(
-                self.input_names, oname, self.table_outputs[oname], output_scale=HI_DPI_EXPORT_SCALE
-            )
-            pages.append((f"Karnaugh Map - {oname}", hi_km.image))
+        # 1) Kombinasyonel modda tüm çıkışların 300-DPI K-Map sayfaları
+        if not self.is_sequential_mode:
+            for oname in self.output_names:
+                hi_km = solve_and_render_kmap(
+                    self.input_names, oname, self.table_outputs[oname], output_scale=HI_DPI_EXPORT_SCALE
+                )
+                pages.append((f"Karnaugh Map - {oname}", hi_km.image))
 
-        # 2) Pre-Lab Cebirsel Çözüm & 1->2->3 Kurulum Sayfaları
+        # 2) Pre-Lab Çözüm & 1->2->3 Kurulum Sayfaları
         pages.extend(
             render_prelab_summary_pages(
                 f"Girişler: {', '.join(self.input_names)}  |  Çıkışlar: {', '.join(self.output_names)}",
@@ -2517,12 +2998,18 @@ class LogicLabStudioWindow(QMainWindow):
             )
         )
 
-        # 3) Seçili tüm simülasyon durumları (300-DPI)
+        # 3) Seçili tüm simülasyon durumları / adımları (300-DPI)
         num_in = len(self.input_names)
         for r in rows:
-            bits_str = format(r, f"0{num_in}b")
-            hi_sch = render_circuit_state(self.circuit, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
-            pages.append((f"Simulation State #{r:02d} ({bits_str})", hi_sch.image))
+            if self.is_sequential_mode and 0 <= r < len(self.seq_results):
+                sr = self.seq_results[r]
+                bits_str = "".join(str(sr.input_bits.get(v, 0)) for v in self.input_names)
+                hi_img, _ = self._render_state_for_index(r, HI_DPI_EXPORT_SCALE)
+                pages.append((f"Seq Step #{r:02d} ({bits_str}) - {sr.note}", hi_img))
+            else:
+                bits_str = format(r, f"0{num_in}b")
+                hi_sch = render_circuit_state(self.circuit, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
+                pages.append((f"Simulation State #{r:02d} ({bits_str})", hi_sch.image))
 
         save_lossless_highres_pdf(out_pdf, pages)
         self._set_status(f"✓ {len(pages)} sayfalık 300-DPI Kayıpsız PDF kaydedildi!")

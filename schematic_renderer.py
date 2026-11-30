@@ -430,10 +430,13 @@ def render_circuit_state(
     row_index: int,
     options: Optional[RenderOptions] = None,
     output_scale: float = 1.0,
+    explicit_input_bits: Optional[Dict[str, int]] = None,
+    explicit_signals: Optional[Dict[str, int]] = None,
+    step_label: Optional[str] = None,
 ) -> RenderResult:
     """
     Orijinal SimulIDE 1.1.0 öğrenci devresi görünümünde (sarı kareli kağıt, ortak +5V turuncu kaynak,
-    GND bağlantılı anahtarlar, şeritsiz nokta-düğümlü kablolar, sade mavi 1-2-3 kapı numaraları,
+    GND bağlantılı anahtarlar, şeritsiz nokta-düğümlü kablolar, geri besleme hatları, sade mavi 1-2-3 kapı numaraları,
     330 Ω beyaz direnç ve ortak GND'li LED'ler) yüksek çözünürlüklü devre görüntüsü üretir.
     """
     opts = options or RenderOptions()
@@ -441,11 +444,20 @@ def render_circuit_state(
 
     num_in = len(circuit.input_names)
     num_out = len(circuit.output_names)
-    input_bits = {
-        circuit.input_names[i]: (row_index >> (num_in - 1 - i)) & 1
-        for i in range(num_in)
-    }
-    sig_vals, out_vals = circuit.evaluate_state(input_bits)
+    if explicit_input_bits is not None:
+        input_bits = {v: (1 if explicit_input_bits.get(v, 0) else 0) for v in circuit.input_names}
+    else:
+        input_bits = {
+            circuit.input_names[i]: (row_index >> (num_in - 1 - i)) & 1
+            for i in range(num_in)
+        }
+    if explicit_signals is not None:
+        sig_vals = dict(explicit_signals)
+        for v in circuit.input_names:
+            sig_vals[v] = input_bits[v]
+        out_vals = {oname: sig_vals.get(drv, 0) for oname, drv in circuit.output_drivers.items()}
+    else:
+        sig_vals, out_vals = circuit.evaluate_state(input_bits)
 
     stages: Dict[int, List[GateInstance]] = {}
     for g in circuit.gates:
@@ -467,22 +479,25 @@ def render_circuit_state(
     # Sol kat yerleşimi: Turuncu +5V -> Anahtarlar (SPDT / Push karma destekli!) -> Doğrudan Dallanma Koridoru
     sw_cx_l = chrome_left + 148
     pulldown_zone = (num_pb * 28 + 24) if num_pb > 0 else 16
-    in_branch_zone = max(36, num_in * 14 + 22)
+    seq_extra_in_zone = 26 if circuit.is_sequential else 0
+    in_branch_zone = max(36, num_in * 14 + 22 + seq_extra_in_zone)
     gates_start_x = sw_cx_l + 40 + pulldown_zone + in_branch_zone
 
-    stage_pitch = 164
-    out_corridor_extra = max(0, (num_out - 3) * 10)
+    stage_pitch = 176 if circuit.is_sequential else 164
+    out_corridor_extra = max(0, (num_out - 3) * 10) + (20 if circuit.is_sequential else 0)
     out_stage_x = gates_start_x + (num_stages * stage_pitch if circuit.gates else 28) + 18 + out_corridor_extra
 
     logical_w = max(860, out_stage_x + 178)
-    gnd_bottom_reserve = 92  # Sol anahtar GND'si ve sağ LED GND'si için temiz alt alan
+    top_fb_pad = 66 if circuit.is_sequential else 46
+    gnd_bottom_reserve = 104 if circuit.is_sequential else 92
+    gate_row_pitch = 96 if circuit.is_sequential else 82
     rows_h = max(
         num_in * 78 + 44,
-        max_gates_in_stage * 82 + 54,
-        num_out * 76 + 50,
-        250,
+        max_gates_in_stage * gate_row_pitch + 58,
+        num_out * 82 + 54,
+        260,
     )
-    logical_h = chrome_top + 42 + rows_h + gnd_bottom_reserve + banner_bot
+    logical_h = chrome_top + top_fb_pad + rows_h + gnd_bottom_reserve + banner_bot
 
     W, H = logical_w * s, logical_h * s
     base = Image.new("RGBA", (W, H), SIM_BG_CREAM)
@@ -510,7 +525,7 @@ def render_circuit_state(
         is_maj = ((gy - sy0) % step_major) == 0
         draw.line([(sx0, gy), (W, gy)], fill=SIM_GRID_MAJOR if is_maj else SIM_GRID_MINOR, width=max(1, s // 2))
 
-    usable_top = chrome_top + 46
+    usable_top = chrome_top + top_fb_pad
     usable_bot = logical_h - banner_bot - gnd_bottom_reserve
     usable_h = max(140, usable_bot - usable_top)
     lw_wire = max(2, int(2.2 * s))
@@ -607,9 +622,9 @@ def render_circuit_state(
             btn_fill = (196, 202, 210) if bval == 1 else (222, 225, 230)
             draw.rounded_rectangle(btn_box, radius=3 * s, fill=btn_fill, outline=(135, 140, 148), width=max(1, int(1.5 * s)))
 
-            # Giriş harfi (SimulIDE laciverti — uzun isimlerde sola hizalı)
-            lbl_off_x = (14 + len(vname) * 7.5) * s
-            draw.text((sw_cx - lbl_off_x, cy - 31 * s), vname, fill=SIM_LABEL_BLUE, font=font_lbl)
+            # Giriş harfi (gri butonun hemen sol-üstünde, sol GND hattına değmeyecek mesafede)
+            lbl_x = sw_cx - min(25.0, 12.0 + len(vname) * 6.0) * s
+            draw.text((lbl_x, cy - 31 * s), vname, fill=SIM_LABEL_BLUE, font=font_lbl)
 
             signal_origins[vname] = (sw_cx + 20 * s, cy)
             switch_hitboxes[vname] = (
@@ -636,9 +651,9 @@ def render_circuit_state(
             key_ch = vname[:2].lower()
             draw.text((sw_cx - (3.5 * len(key_ch)) * s, cy + 6 * s), key_ch, fill=(30, 35, 42), font=font_val)
 
-            # Sol-üstte mavi giriş adı (R, S / A, B, C...)
-            lbl_off_x = (13 + len(vname) * 7.0) * s
-            draw.text((sw_cx - lbl_off_x, cy - 28 * s), vname, fill=SIM_LABEL_BLUE, font=font_lbl)
+            # Üstte mavi giriş adı (sol GND hattına değmeden net okunur)
+            lbl_x = sw_cx - (len(vname) * 3.8) * s
+            draw.text((lbl_x, cy - 29 * s), vname, fill=SIM_LABEL_BLUE, font=font_lbl)
 
             # Çıkış hattı üzerinde 1 kΩ pull-down düğüm noktası (●)
             pd_x = (sw_cx_l + 32 + pb_rank * 28) * s
@@ -805,8 +820,8 @@ def render_circuit_state(
                 targets.append((bridge_x, entry_y, owner_id))
                 bridged_ties.append((bridge_x, entry_y, pts))
 
-        # ÖZEL DURUM: Tek hedef varsa ve aynı Y hizasında önünde kapı yoksa CETVEL GİBİ DÜZ ÇİZ!
-        if len(targets) == 1:
+        # ÖZEL DURUM: Tek İLERİ hedef varsa ve aynı Y hizasında önünde kapı yoksa CETVEL GİBİ DÜZ ÇİZ!
+        if len(targets) == 1 and targets[0][0] > sx + 2 * s:
             dx, dy, dst_id = targets[0]
             ign = {sig_name, dst_id}
             if abs(sy - dy) < 1.5 * s and not _hits_any_gate(sx, dx, sy, ign) and not _horiz_collides(sy, sx, dx, sig_name):
@@ -825,8 +840,10 @@ def render_circuit_state(
             base_in_x = (sw_cx_l + 36 + pulldown_zone) * s
             trunk_x = _alloc_x(base_in_x + v_idx * 11 * s, 1.0)
         else:
-            # Tek hedefli Z-büküm ise tam orta noktadan dön; çok hedefliyse çıkışa yakın ayrıl
-            pref_tx = ((sx + targets[0][0]) / 2.0) if len(targets) == 1 else (sx + 18 * s)
+            if len(targets) == 1 and targets[0][0] > sx + 20 * s:
+                pref_tx = (sx + targets[0][0]) / 2.0
+            else:
+                pref_tx = sx + 18 * s
             trunk_x = _alloc_x(pref_tx, 1.0)
 
         draw.line([(sx, sy), (trunk_x, sy)], fill=wcol, width=lw_wire)
@@ -834,6 +851,35 @@ def render_circuit_state(
 
         tap_ys: List[float] = []
         for dx, dy, dst_id in targets:
+            is_feedback = (dx < trunk_x - 2 * s)
+            if is_feedback:
+                # GERİ BESLEME HATTI (Sağdan sola: Çapraz bağlı Latch veya Dış Q/Q' Geri Besleme!)
+                is_local_latch = (sx - dx) < (stage_pitch * 1.35) * s
+                drop_x = _alloc_x(dx - (13 if is_local_latch else 16) * s, -1.0)
+                lane_y: Optional[float] = None
+                if is_local_latch:
+                    mid_pair_y = (sy + dy) / 2.0
+                    offs = [-6.0, 6.0, -12.5, 12.5, -19.0, 19.0] if sy < dy else [6.0, -6.0, 12.5, -12.5, 19.0, -19.0]
+                    for off in offs:
+                        cand_y = mid_pair_y + off * s
+                        if not _hits_any_gate(trunk_x, drop_x, cand_y, set()) and not _horiz_collides(cand_y, trunk_x, drop_x, sig_name):
+                            lane_y = cand_y
+                            used_horiz_segs.append((lane_y, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
+                            break
+                if lane_y is None:
+                    # Çok katmanlı dış geri besleme: Üst veya alt temiz geri besleme otobanından dön!
+                    if dy <= mid_canvas_y:
+                        base_fb_y = (usable_top - 22) * s
+                        lane_y = _alloc_free_y(base_fb_y, trunk_x, drop_x, sig_name, -1.0, set())
+                    else:
+                        base_fb_y = (usable_bot + 8) * s
+                        lane_y = _alloc_free_y(base_fb_y, trunk_x, drop_x, sig_name, 1.0, set())
+
+                tap_ys.append(lane_y)
+                draw.line([(trunk_x, lane_y), (drop_x, lane_y), (drop_x, dy), (dx, dy)], fill=wcol, width=lw_wire)
+                used_horiz_segs.append((dy, min(drop_x, dx), max(drop_x, dx), sig_name))
+                continue
+
             ign = {sig_name, dst_id}
             if not _hits_any_gate(trunk_x, dx, dy, ign) and not _horiz_collides(dy, trunk_x, dx, sig_name):
                 tap_ys.append(dy)
@@ -847,7 +893,7 @@ def render_circuit_state(
                     lane_y = cand_near
                     used_horiz_segs.append((lane_y, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
                 else:
-                    base_lane = (usable_top - 14) * s if dy <= mid_canvas_y else (usable_bot + 10) * s
+                    base_lane = (usable_top - 14) * s if dy <= mid_canvas_y else (usable_bot + 8) * s
                     lane_y = _alloc_free_y(base_lane, trunk_x, drop_x, sig_name, -1.0 if dy <= mid_canvas_y else 1.0, ign)
 
                 tap_ys.append(lane_y)
@@ -971,14 +1017,17 @@ def render_circuit_state(
     if opts.show_state_banner:
         by0 = (logical_h - banner_bot) * s
         draw.rectangle([0, by0, W, H], fill=(15, 23, 42))
-        total_rows = 1 << num_in
         in_summary = "  ".join(f"{k}={input_bits[k]}" for k in circuit.input_names)
         out_summary = "  ".join(f"{k}={out_vals[k]}" for k in circuit.output_names)
         bits_bin = "".join(str(input_bits[k]) for k in circuit.input_names)
-        banner_txt = (
-            f"Durum #{row_index:02d}/{total_rows - 1:02d} ({bits_bin})   |   "
-            f"Girişler: {in_summary}   →   Çıkış: {out_summary}"
-        )
+        if step_label:
+            banner_txt = f"{step_label} ({bits_bin})   |   Girişler: {in_summary}   →   Çıkış: {out_summary}"
+        else:
+            total_rows = 1 << num_in
+            banner_txt = (
+                f"Durum #{row_index:02d}/{total_rows - 1:02d} ({bits_bin})   |   "
+                f"Girişler: {in_summary}   →   Çıkış: {out_summary}"
+            )
         draw.text((14 * s, by0 + 10 * s), banner_txt, fill=(248, 250, 252), font=font_sm)
 
     out_w = max(1, int(round(logical_w * output_scale)))
@@ -1051,6 +1100,12 @@ def _snap4(val: int | float) -> int:
 
 
 def _ortho_points(x1: int, y1: int, x2: int, y2: int, mid_x: Optional[int] = None) -> str:
+    if x2 < x1:
+        # Geri besleme bağlantısı (.sim1 içinde kapı gövdesini kesmeden üst/orta boşluktan dön)
+        loop_y = _snap4((y1 + y2) / 2.0) if abs(y1 - y2) >= 48 else _snap4(min(y1, y2) - 44)
+        rx = _snap4(x1 + 12)
+        lx = _snap4(x2 - 12)
+        return f"{x1},{y1},{rx},{y1},{rx},{loop_y},{lx},{loop_y},{lx},{y2},{x2},{y2}"
     if x1 == x2 or y1 == y2:
         return f"{x1},{y1},{x2},{y2}"
     mx = _snap4(mid_x if mid_x is not None else (x1 + x2) / 2.0)

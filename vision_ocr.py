@@ -96,11 +96,39 @@ def extract_logic_from_image(image: Image.Image, api_key: str) -> Tuple[Optional
     rgb.save(buf, format="JPEG", quality=88)
     b64_img = base64.b64encode(buf.getvalue()).decode("ascii")
 
-    prompt = """Sen bir Sayısal Tasarım (Logic Design) laboratuvar asistanısın.
-Verilen ekran görüntüsündeki (doğruluk tablosu / truth table, Karnaugh haritası, Boolean denklemi, minterm Σm(...) ifadesi veya devre sorusu) verileri dikkatle oku ve SADECE geçerli bir JSON nesnesi döndür (markdown kod bloğu dışında açıklama yazma).
+    prompt = """Sen uzman bir Sayısal Tasarım (Logic Design) laboratuvar asistanısın.
+Verilen ekran görüntüsünü dikkatle incele ve SADECE geçerli bir JSON nesnesi döndür (markdown kod bloğu dışında ek açıklama yazma).
 
-JSON şeması:
+Görsel İKİ TÜR içerikten biri olabilir:
+A) ARDIŞIL DEVRE / FLIP-FLOP / LATCH VEYA KAPI ŞEMASI (Gate-Level Schematic):
+   Örn: JK Flip-Flop, Master-Slave JK Latch (Pr/Cr'li), SR Latch (NOR/NAND), Gated D Latch, T Flip-Flop veya kapılardan oluşan herhangi bir devre şeması.
+B) KOMBİNASYONEL SORU:
+   Doğruluk tablosu (Truth Table), Karnaugh Haritası (K-Map), Boolean denklemi veya Σm(...) minterm ifadesi.
+
+Eğer görselde KAPI ŞEMASI (özellikle Flip-Flop / Latch / Geri beslemeli devre) varsa şu JSON şemasını döndür:
 {
+  "circuit_mode": "sequential",
+  "title": "Master-Slave JK Flip-Flop (Pr & Cr ile)",
+  "inputs": ["Pr", "Cr", "CLK", "J", "K"],
+  "outputs": ["Q", "Q'"],
+  "gates": [
+    {"id": "G1", "type": "NAND", "inputs": ["Q'", "J", "CLK"], "stage": 0},
+    {"id": "G2", "type": "NAND", "inputs": ["CLK", "K", "Q"], "stage": 0},
+    {"id": "G5", "type": "NAND", "inputs": ["CLK", "CLK"], "stage": 0},
+    {"id": "G3", "type": "NAND", "inputs": ["Pr", "G1", "G4"], "stage": 1},
+    {"id": "G4", "type": "NAND", "inputs": ["G3", "G2", "Cr"], "stage": 1},
+    {"id": "G6", "type": "NAND", "inputs": ["G3", "G5"], "stage": 2},
+    {"id": "G7", "type": "NAND", "inputs": ["G5", "G4"], "stage": 2},
+    {"id": "G8", "type": "NAND", "inputs": ["G6", "G9"], "stage": 3},
+    {"id": "G9", "type": "NAND", "inputs": ["G8", "G7"], "stage": 3}
+  ],
+  "output_drivers": {"Q": "G8", "Q'": "G9"},
+  "summary": "Master-Slave JK Flip-Flop (9x NAND, Pr/Cr asenkron girişli)"
+}
+
+Eğer görselde DOĞRULUK TABLOSU / K-MAP / BOOLEAN DENKLEMİ varsa şu JSON şemasını döndür:
+{
+  "circuit_mode": "combinational",
   "inputs": ["A", "B", "C"],
   "outputs": ["F"],
   "equations": ["F = A'B + BC"],
@@ -111,12 +139,14 @@ JSON şeması:
   "summary": "Kısa Türkçe özet"
 }
 
-KURALLAR:
-1. "inputs": Giriş değişken isimleri (en az 1, en fazla 6 değişken, örn. ["A","B","C","D"]).
-2. "outputs": Çıkış isimleri (1 ile 12 arası, örn. ["F"], ["S", "Cout"] veya 7-segment ["a","b","c","d","e","f","g"]).
-3. Görselde Truth Table veya Karnaugh Haritası varsa, "truth_table" içinde her çıkış için 2^(giriş sayısı) uzunluğunda ("0" indeksinden 2^N-1 indeksine standart ikili sırayla: 000, 001, 010, ...) "0", "1" veya "X" (don't care) dizisi ver.
-4. Görselde yalnız denklem veya Σm(...) varsa "truth_table" boş {} bırakılabilir, "equations" dizisine standart biçimde (NOT için A', XOR için ^, OR için +, AND için * kullanarak, örn. "F = A'*B + C*D" veya "F = m(1,3,5,7) + d(2)") yaz.
-5. Eğer soruda kapı kısıtlaması belirtilmişse (örn. "only NAND gates", "sadece NOR kapıları ile", "using AND, OR, NOT") "allowed_gates" listesine ["NAND"] gibi büyük harfle ekle; belirtilmemişse [] bırak."""
+KAPI ŞEMASI OKUMA KURALLARI (ÇOK ÖNEMLİ):
+1. Kapı türlerini ("NAND", "NOR", "AND", "OR", "XOR", "XNOR", "NOT") çıkışlarındaki küçük tersleme yuvarlağına (bubble) dikkat ederek tam doğru belirle.
+2. İki girişi birbirine köprülenmiş (tied) tek sinyalli NAND/NOR tersleyicileri (örn. CLK tersleyici) {"type": "NAND", "inputs": ["CLK", "CLK"]} olarak yaz.
+3. Çapraz bağlı (cross-coupled) mandallarda (SR / Master / Slave latch) her iki kapının birbirinin çıkışını girdi olarak aldığını eksiksiz yaz (örn. G3 girişinde G4, G4 girişinde G3; G8 girişinde G9, G9 girişinde G8).
+4. Çıkıştan en başa dönen dış geri besleme (outer feedback) kablolarını parmağınla takip et: Üstten dönen hat Q' (G9) mu yoksa Q (G8) mi kontrol et (standart Master-Slave JK Flip-Flop'ta üst J kapısına Q', alt K kapısına Q geri beslenir!).
+5. Üstü çizgili çıkışları (\bar{Q}, Q̄) her zaman "Q'" olarak adlandır.
+6. Soldan sağa her kapı sütununa 0'dan başlayarak "stage" (0, 1, 2, 3...) numarası ver.
+7. Kombinasyonel modda "inputs" en fazla 6 değişken (2^N satırlık standart 000..111 sırasıyla "truth_table") olmalıdır."""
 
     req_body = {
         "contents": [
@@ -142,7 +172,7 @@ KURALLAR:
                 headers={"Content-Type": "application/json", "User-Agent": "LogicLabStudio/1.0"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with urllib.request.urlopen(req, timeout=35) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
             cands = res.get("candidates") or []
             if not cands:

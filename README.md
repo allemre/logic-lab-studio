@@ -4,6 +4,9 @@ Sayısal Tasarım (Logic Design) dersleri, Pre-Lab raporları ve SimulIDE labora
 
 ## ✨ Başlıca Özellikler
 
+- **🔁 Ardışıl Devre (Flip-Flop & Latch) Şema Okuyucu ve Canlı Simülatör:**
+  - Lab föyündeki **Master-Slave JK Flip-Flop (`Pr` & `Cr` dahil), SR Latch, Gated D Latch, D/T Flip-Flop** kapı şemalarını `Ctrl+V` veya görsel yükleme ile tanır; geri besleme döngülerini (cross-coupled latch & dış `Q / Q'` geri beslemeleri) otomatik kurar.
+  - Şema üzerinde anahtarlara tıklayarak veya **`⚡ CLK Darbesi (0→1→0)`** butonuyla gerçek zamanlı durum geçişlerini (`Hold`, `Set`, `Reset`, `Toggle`, `Async Preset/Clear`) canlı simüle eder; hazır Flip-Flop şablonları ve netlist editörü içerir.
 - **🗺️ 6-Bit Görsel Karnaugh Haritası (K-Map) Çözücü:**
   - `1..6` bitlik (`64` hücreye kadar Gray komşuluklu `4×4` alt harita matrisi) Karnaugh haritalarını çizer.
   - Asal bileşen gruplarını (kenar ve köşe taşmalı *wrap-around* halkalar dahil) renkli halkalarla yuvarlak içine alır.
