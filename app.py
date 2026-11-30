@@ -795,6 +795,7 @@ class LogicLabStudioWindow(QMainWindow):
         self._autoplay_timer = QTimer(self)
         self._autoplay_timer.setInterval(750)
         self._autoplay_timer.timeout.connect(lambda: self._step_state(1))
+        self._push_release_timers: Dict[str, Tuple[QTimer, int]] = {}
 
         self.ocrFinished.connect(self._apply_ocr_result)
         self.exportFinished.connect(self._on_export_finished)
@@ -1576,6 +1577,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.out_names_edit.setText(", ".join(self.output_names))
 
     def _exit_sequential_mode(self) -> None:
+        self._cancel_all_push_timers()
         self.is_sequential_mode = False
         self.live_seq_override = False
         self.seq_controls_bar.setVisible(False)
@@ -1609,6 +1611,7 @@ class LogicLabStudioWindow(QMainWindow):
         input_modes_hint: Optional[Dict[str, str]] = None,
         sync_netlist_box: bool = True,
     ) -> None:
+        self._cancel_all_push_timers()
         self.is_sequential_mode = True
         self.live_seq_override = False
         self.circuit = circ
@@ -2078,6 +2081,7 @@ class LogicLabStudioWindow(QMainWindow):
         if self._updating_table or current_row < 0:
             return
         if current_row != self.current_row:
+            self._cancel_all_push_timers()
             self.current_row = current_row
             if self.is_sequential_mode and 0 <= current_row < len(self.seq_results):
                 self.live_seq_override = False
@@ -2512,41 +2516,110 @@ class LogicLabStudioWindow(QMainWindow):
         self.current_hitboxes = hitboxes
         self.schematic_canvas.set_pil_image(img)
 
+    def _cancel_all_push_timers(self) -> None:
+        for tmr, _ in list(self._push_release_timers.values()):
+            tmr.stop()
+            tmr.deleteLater()
+        self._push_release_timers.clear()
+
+    def _get_live_input_bit(self, vname: str) -> int:
+        if self.is_sequential_mode:
+            if self.live_seq_bits and vname in self.live_seq_bits:
+                return int(self.live_seq_bits[vname])
+            if 0 <= self.current_row < len(self.seq_results):
+                return int(self.seq_results[self.current_row].input_bits.get(vname, 0))
+            return 0
+        if vname not in self.input_names:
+            return 0
+        idx = self.input_names.index(vname)
+        bit_pos = len(self.input_names) - 1 - idx
+        return (self.current_row >> bit_pos) & 1
+
+    def _apply_input_bit_value(self, vname: str, new_val: int) -> Dict[str, int]:
+        if self.circuit is None or vname not in self.input_names:
+            return {}
+        val_clean = 1 if new_val else 0
+        if self.is_sequential_mode:
+            if not self.live_seq_bits:
+                self.live_seq_bits = {v: self._get_live_input_bit(v) for v in self.input_names}
+            self.live_seq_bits[vname] = val_clean
+            new_sig, new_out = self.circuit.evaluate_state(
+                self.live_seq_bits,
+                prev_signals=self.live_seq_signals or None,
+            )
+            self.live_seq_signals = new_sig
+            self.live_seq_override = True
+            for r_i, (s_bits, _) in enumerate(self.seq_steps):
+                if all(s_bits.get(k, 0) == self.live_seq_bits.get(k, 0) for k in self.input_names):
+                    self.current_row = r_i
+                    self._updating_table = True
+                    self.table.selectRow(r_i)
+                    self._updating_table = False
+                    break
+            self.render_current_state()
+            return new_out
+
+        idx = self.input_names.index(vname)
+        bit_pos = len(self.input_names) - 1 - idx
+        if val_clean == 1:
+            self.current_row |= (1 << bit_pos)
+        else:
+            self.current_row &= ~(1 << bit_pos)
+        self._updating_table = True
+        self.table.selectRow(self.current_row)
+        self._updating_table = False
+        self.render_current_state()
+        _, ovals = self.circuit.evaluate_state(
+            {self.input_names[i]: (self.current_row >> (len(self.input_names) - 1 - i)) & 1 for i in range(len(self.input_names))}
+        )
+        return ovals
+
+    def _release_push_button(self, vname: str, orig_val: int) -> None:
+        entry = self._push_release_timers.pop(vname, None)
+        if entry is not None:
+            entry[0].stop()
+            entry[0].deleteLater()
+        if self.circuit is None or vname not in self.input_names:
+            return
+        new_out = self._apply_input_bit_value(vname, orig_val)
+        out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
+        self._set_status(f"🔘 '{vname}' butonu bırakıldı ({vname}={orig_val})  →  {out_txt}")
+
     def _on_schematic_clicked(self, lx: float, ly: float) -> None:
         if self.circuit is None:
             return
-        num_in = len(self.input_names)
-        for idx, vname in enumerate(self.input_names):
+        for vname in self.input_names:
             box = self.current_hitboxes.get(vname)
             if box and box[0] <= lx <= box[2] and box[1] <= ly <= box[3]:
-                if self.is_sequential_mode:
-                    if not self.live_seq_bits:
-                        self.live_seq_bits = {v: 0 for v in self.input_names}
-                    self.live_seq_bits[vname] = 1 - self.live_seq_bits.get(vname, 0)
-                    new_sig, new_out = self.circuit.evaluate_state(
-                        self.live_seq_bits,
-                        prev_signals=self.live_seq_signals or None,
-                    )
-                    self.live_seq_signals = new_sig
-                    self.live_seq_override = True
-                    # Tabloda bu giriş kombinasyonuna karşılık gelen satır varsa otomatik seç
-                    for r_i, (s_bits, _) in enumerate(self.seq_steps):
-                        if all(s_bits.get(k, 0) == self.live_seq_bits.get(k, 0) for k in self.input_names):
-                            self.current_row = r_i
-                            self._updating_table = True
-                            self.table.selectRow(r_i)
-                            self._updating_table = False
-                            break
-                    self.render_current_state()
-                    out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
-                    self._set_status(f"🔁 {vname}={self.live_seq_bits[vname]}  →  {out_txt}")
+                is_pb = (self.input_modes.get(vname, "switch") == "push_button")
+                if is_pb:
+                    # Push Button: Tıkla-bırak (momentary) — basınca değişir, 1.5 sn sonra orijinal durumuna döner!
+                    if vname in self._push_release_timers:
+                        tmr_old, orig_val = self._push_release_timers.pop(vname)
+                        tmr_old.stop()
+                        tmr_old.deleteLater()
+                        self._release_push_button(vname, orig_val)
+                    else:
+                        orig_val = self._get_live_input_bit(vname)
+                        pressed_val = 1 - orig_val
+                        new_out = self._apply_input_bit_value(vname, pressed_val)
+                        tmr = QTimer(self)
+                        tmr.setSingleShot(True)
+                        tmr.timeout.connect(lambda vn=vname, ov=orig_val: self._release_push_button(vn, ov))
+                        self._push_release_timers[vname] = (tmr, orig_val)
+                        tmr.start(1500)
+                        out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
+                        self._set_status(
+                            f"🔘 '{vname}' basıldı ({vname}={pressed_val}, 1.5 sn sonra bırakılacak)  →  {out_txt}",
+                            "#38bdf8",
+                        )
                 else:
-                    bit_pos = num_in - 1 - idx
-                    self.current_row ^= (1 << bit_pos)
-                    self._updating_table = True
-                    self.table.selectRow(self.current_row)
-                    self._updating_table = False
-                    self.render_current_state()
+                    # SPDT Anahtar: Kalıcı (toggle) — tekrar tıklayana kadar konumunu korur
+                    cur_val = self._get_live_input_bit(vname)
+                    new_out = self._apply_input_bit_value(vname, 1 - cur_val)
+                    if self.is_sequential_mode:
+                        out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
+                        self._set_status(f"🔀 {vname}={1 - cur_val}  →  {out_txt}")
                 break
 
     def _on_schematic_right_clicked(self, lx: float, ly: float) -> None:
@@ -2555,10 +2628,15 @@ class LogicLabStudioWindow(QMainWindow):
         for vname in self.input_names:
             box = self.current_hitboxes.get(vname)
             if box and box[0] <= lx <= box[2] and box[1] <= ly <= box[3]:
+                if vname in self._push_release_timers:
+                    tmr_old, _ = self._push_release_timers.pop(vname)
+                    tmr_old.stop()
+                    tmr_old.deleteLater()
                 self._toggle_single_input_mode(vname)
                 break
 
     def _step_state(self, delta: int, absolute: bool = False) -> None:
+        self._cancel_all_push_timers()
         num_rows = len(self.seq_results) if self.is_sequential_mode else (1 << len(self.input_names))
         if num_rows <= 0:
             return
@@ -3065,6 +3143,7 @@ class LogicLabStudioWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._autoplay_timer.stop()
+        self._cancel_all_push_timers()
         self._save_config()
         super().closeEvent(event)
 
