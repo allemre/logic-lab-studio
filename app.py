@@ -79,6 +79,7 @@ from logic_engine import (
     build_truth_table_latex,
     evaluate_equations_to_table,
     format_circuit_as_netlist_text,
+    generate_characteristic_test_steps,
     generate_default_sequential_steps,
     is_netlist_text,
     parse_netlist_text,
@@ -1048,7 +1049,7 @@ class LogicLabStudioWindow(QMainWindow):
         seq_tpl_row = QHBoxLayout()
         seq_tpl_row.setSpacing(4)
         for s_lbl, s_key in [
-            ("JK M-S (Fig 4)", "jk_ms_pr_cr"),
+            ("JK Master-Slave", "jk_ms_pr_cr"),
             ("SR NOR", "sr_nor_latch"),
             ("D Latch", "d_latch"),
             ("D FF", "d_ms_ff"),
@@ -1221,24 +1222,32 @@ class LogicLabStudioWindow(QMainWindow):
         sc_lay.setContentsMargins(0, 0, 0, 0)
         sc_lay.setSpacing(5)
 
-        btn_clk_pulse = QPushButton("⚡ CLK Darbesi (0→1→0)")
+        btn_clk_pulse = QPushButton("⚡ CLK Darbesi")
         btn_clk_pulse.setObjectName("BtnBlue")
         btn_clk_pulse.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_clk_pulse.setToolTip("Saat (CLK/EN) girişine tam bir yükselen + düşen kenar darbesi uygular ve Q çıkışını günceller.")
         btn_clk_pulse.clicked.connect(self._pulse_clock_step)
         sc_lay.addWidget(btn_clk_pulse, 1)
 
-        btn_add_step = QPushButton("➕ Adım Ekle")
+        self.btn_seq_2n = QPushButton("🔢 2^N Tablo")
+        self.btn_seq_2n.setObjectName("BtnGhost")
+        self.btn_seq_2n.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_seq_2n.setToolTip("Tüm 2^N ikili giriş kombinasyonlarını (örn. 5 giriş = 32 durum) listeler.")
+        self.btn_seq_2n.clicked.connect(self._reset_seq_timeline)
+        sc_lay.addWidget(self.btn_seq_2n)
+
+        btn_seq_char = QPushButton("🔁 Clock Test")
+        btn_seq_char.setObjectName("BtnGhost")
+        btn_seq_char.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_seq_char.setToolTip("Hold, Set, Reset ve Toggle saat darbelerini adım adım test eden kompakt diziyi yükler.")
+        btn_seq_char.clicked.connect(self._load_characteristic_seq_test)
+        sc_lay.addWidget(btn_seq_char)
+
+        btn_add_step = QPushButton("➕ Ekle")
         btn_add_step.setObjectName("BtnGhost")
         btn_add_step.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         btn_add_step.clicked.connect(self._append_current_seq_step)
         sc_lay.addWidget(btn_add_step)
-
-        btn_rst_seq = QPushButton("↺ Sıfırla")
-        btn_rst_seq.setObjectName("BtnGhost")
-        btn_rst_seq.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        btn_rst_seq.clicked.connect(self._reset_seq_timeline)
-        sc_lay.addWidget(btn_rst_seq)
 
         self.seq_controls_bar.setVisible(False)
         lay.addWidget(self.seq_controls_bar)
@@ -1641,14 +1650,16 @@ class LogicLabStudioWindow(QMainWindow):
         self.seq_steps = generate_default_sequential_steps(circ, ocr_steps=ocr_steps)
         self.seq_results = simulate_sequential_timeline(circ, self.seq_steps)
         self.selected_rows = set(range(len(self.seq_results)))
-        self.current_row = min(3, max(0, len(self.seq_results) - 1))
+        self.current_row = 0
         if self.seq_results:
             sr0 = self.seq_results[self.current_row]
             self.live_seq_bits = dict(sr0.input_bits)
             self.live_seq_signals = dict(sr0.signal_values)
 
+        total_2n = 1 << min(6, len(self.input_names))
+        self.btn_seq_2n.setText(f"🔢 {total_2n} Durum")
         self.seq_controls_bar.setVisible(True)
-        self.lbl_middle_title.setText("🔁 Flip-Flop Adım Tablosu (Zaman Sıralı)")
+        self.lbl_middle_title.setText(f"🔁 Ardışıl Durum Tablosu ({len(self.seq_results)} Durum)")
         self.lbl_middle_hint.setText(
             "• Giriş hücresine tıkla: 0↔1 değiştir (tüm adımlar güncellenir)\n"
             "• Şemada anahtarlara tıkla veya ⚡ CLK Darbesi ver!"
@@ -1723,8 +1734,18 @@ class LogicLabStudioWindow(QMainWindow):
             return
         self.seq_steps = generate_default_sequential_steps(self.circuit)
         self.selected_rows = set(range(len(self.seq_steps)))
+        self.lbl_middle_title.setText(f"🔁 Ardışıl Durum Tablosu ({len(self.seq_steps)} Durum)")
         self._recompute_seq_timeline(select_row=0)
-        self._set_status("↺ Flip-Flop simülasyon adımları baştan sıfırlandı!")
+        self._set_status(f"✓ Tüm {len(self.seq_steps)} ikili giriş durumu listelendi!")
+
+    def _load_characteristic_seq_test(self) -> None:
+        if self.circuit is None or not self.is_sequential_mode:
+            return
+        self.seq_steps = generate_characteristic_test_steps(self.circuit)
+        self.selected_rows = set(range(len(self.seq_steps)))
+        self.lbl_middle_title.setText(f"🔁 Karakteristik Test Dizisi ({len(self.seq_steps)} Adım)")
+        self._recompute_seq_timeline(select_row=0)
+        self._set_status("✓ Hold / Set / Reset / Toggle saat darbesi test dizisi yüklendi!")
 
     def _on_num_vars_changed(self, _idx: int = 0) -> None:
         self._exit_sequential_mode()
@@ -2508,6 +2529,14 @@ class LogicLabStudioWindow(QMainWindow):
                     )
                     self.live_seq_signals = new_sig
                     self.live_seq_override = True
+                    # Tabloda bu giriş kombinasyonuna karşılık gelen satır varsa otomatik seç
+                    for r_i, (s_bits, _) in enumerate(self.seq_steps):
+                        if all(s_bits.get(k, 0) == self.live_seq_bits.get(k, 0) for k in self.input_names):
+                            self.current_row = r_i
+                            self._updating_table = True
+                            self.table.selectRow(r_i)
+                            self._updating_table = False
+                            break
                     self.render_current_state()
                     out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
                     self._set_status(f"🔁 {vname}={self.live_seq_bits[vname]}  →  {out_txt}")

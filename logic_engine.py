@@ -1707,13 +1707,59 @@ def simulate_sequential_timeline(
     return results
 
 
+def _describe_sequential_bits(circuit: SynthesizedCircuit, bits: Dict[str, int]) -> str:
+    """Verilen giriş kombinasyonunun Flip-Flop / Latch üzerindeki anlamını kısa etiket olarak döndürür."""
+    ins = circuit.input_names
+    upper_map = {v.upper(): v for v in ins}
+    clk_v = next((upper_map[k] for k in ("CLK", "CLOCK", "CP", "C", "EN", "E", "G") if k in upper_map), None)
+    pr_v = next((upper_map[k] for k in ("PR", "PRE", "PRESET", "SD") if k in upper_map), None)
+    cr_v = next((upper_map[k] for k in ("CR", "CLR", "CLEAR", "RST", "RESET", "RD") if k in upper_map), None)
+
+    if pr_v and cr_v and bits.get(pr_v, 1) == 0 and bits.get(cr_v, 1) == 0:
+        return "Yasak / Zorlanmış (Pr=0, Cr=0)"
+    if pr_v and bits.get(pr_v, 1) == 0:
+        return "Async Preset (Pr=0)"
+    if cr_v and bits.get(cr_v, 1) == 0:
+        return "Async Clear (Cr=0)"
+
+    if "J" in upper_map and "K" in upper_map:
+        jv, kv = bits.get(upper_map["J"], 0), bits.get(upper_map["K"], 0)
+        c_val = bits.get(clk_v, 0) if clk_v else 0
+        mode_map = {(0, 0): "Hold", (0, 1): "Reset", (1, 0): "Set", (1, 1): "Toggle"}
+        m_txt = mode_map[(jv, kv)]
+        return f"{m_txt} ({clk_v}={c_val})" if clk_v else m_txt
+
+    if "D" in upper_map:
+        dv = bits.get(upper_map["D"], 0)
+        if clk_v:
+            c_val = bits.get(clk_v, 0)
+            return f"{'Yükle' if c_val else 'Tut'} (D={dv}, {clk_v}={c_val})"
+        return f"D={dv}"
+
+    if "T" in upper_map:
+        tv = bits.get(upper_map["T"], 0)
+        if clk_v:
+            c_val = bits.get(clk_v, 0)
+            return f"{'Toggle' if tv else 'Hold'} ({clk_v}={c_val})"
+        return f"T={tv}"
+
+    if "S" in upper_map and "R" in upper_map:
+        sv, rv = bits.get(upper_map["S"], 0), bits.get(upper_map["R"], 0)
+        is_all_nand = all(g.gate_type == "NAND" for g in circuit.gates) and clk_v is None
+        if is_all_nand:
+            return {(0, 0): "Yasak (0,0)", (0, 1): "Set", (1, 0): "Reset", (1, 1): "Tutma"}[(sv, rv)]
+        return {(0, 0): "Tutma", (0, 1): "Reset", (1, 0): "Set", (1, 1): "Yasak (1,1)"}[(sv, rv)]
+
+    return "Durum (" + "".join(str(bits.get(v, 0)) for v in ins) + ")"
+
+
 def generate_default_sequential_steps(
     circuit: SynthesizedCircuit,
     ocr_steps: Optional[Sequence[dict]] = None,
 ) -> List[Tuple[Dict[str, int], str]]:
     """
-    Görselden okunan yeni bir Flip-Flop / Latch devresi için karakteristik davranışları
-    (Reset/Clear, Hold, Set, Clock Yükselen/Düşen Kenar, Toggle) gösteren adım dizisi üretir.
+    N girişli bir Flip-Flop / Latch devresi için varsayılan olarak TÜM 2^N ikili giriş durumunu
+    (örn. 5 giriş için 00000..11111 = 32 durum) sırasıyla üretir.
     """
     ins = circuit.input_names
     if ocr_steps:
@@ -1721,10 +1767,32 @@ def generate_default_sequential_steps(
         for item in ocr_steps:
             if isinstance(item, dict) and isinstance(item.get("bits"), dict):
                 bmap = {v: (1 if int(item["bits"].get(v, 0)) == 1 else 0) for v in ins}
-                parsed_steps.append((bmap, str(item.get("note", ""))))
-        if len(parsed_steps) >= 2:
+                parsed_steps.append((bmap, str(item.get("note", "")) or _describe_sequential_bits(circuit, bmap)))
+        if len(parsed_steps) >= (1 << min(6, len(ins))):
             return parsed_steps
 
+    eff_n = min(6, len(ins))
+    total_rows = 1 << eff_n
+    steps: List[Tuple[Dict[str, int], str]] = []
+    for r in range(total_rows):
+        bmap: Dict[str, int] = {}
+        for i, vname in enumerate(ins):
+            if i < eff_n:
+                bmap[vname] = (r >> (eff_n - 1 - i)) & 1
+            else:
+                bmap[vname] = 0
+        steps.append((bmap, _describe_sequential_bits(circuit, bmap)))
+    return steps
+
+
+def generate_characteristic_test_steps(
+    circuit: SynthesizedCircuit,
+) -> List[Tuple[Dict[str, int], str]]:
+    """
+    İsteğe bağlı olarak saat kenarlarını (Hold, Set, Reset, Toggle) adım adım test eden
+    kompakt karakteristik darbe dizisini üretir.
+    """
+    ins = circuit.input_names
     upper_map = {v.upper(): v for v in ins}
     clk_v = next((upper_map[k] for k in ("CLK", "CLOCK", "CP", "C", "EN", "E", "G") if k in upper_map), None)
     pr_v = next((upper_map[k] for k in ("PR", "PRE", "PRESET", "SD") if k in upper_map), None)
@@ -1933,10 +2001,10 @@ def build_sequential_latex_table(
     return "\n".join(tab_lines)
 
 
-# Hazır Laboratuvar Flip-Flop & Latch Şablonları (Figure 4 JK Master-Slave dahil!)
+# Hazır Laboratuvar Flip-Flop & Latch Şablonları
 SEQUENTIAL_TEMPLATES: Dict[str, Dict[str, object]] = {
     "jk_ms_pr_cr": {
-        "title": "Master-Slave JK Flip-Flop (Pr & Cr — Figure 4)",
+        "title": "Master-Slave JK Flip-Flop (Pr & Cr)",
         "inputs": ["Pr", "J", "CLK", "K", "Cr"],
         "outputs": ["Q", "Q'"],
         "input_modes": {"Pr": "switch", "J": "switch", "CLK": "push_button", "K": "switch", "Cr": "switch"},
