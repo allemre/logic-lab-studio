@@ -1,0 +1,2566 @@
+"""
+Logic Lab Studio PRO v3.0 — PyQt6 Aurora Glass Arayüzü
+• Kayıpsız (Lossless FlateDecode) 300+ DPI Vektör-Netliğinde PDF Rapor Üretici
+• 1..6 Bit (Maks. 64 Hücre) Etkileşimli Görsel Karnaugh Haritası (K-Map) & Pre-Lab Cebirsel Çözüm Motoru
+• 1..12 Çoklu Çıkış Sentezi (7-Segment a..g, Tam Toplayıcı, Gray Kod vb.)
+• Kapı Kısıtlamalı Sentez (AND, OR, NOT, NAND, NOR, XOR, XNOR + 2-Girişli 74xx Modu)
+• Numaralı (1→2→3) SimulIDE Şema Çizici, Yakınlaştırma (Zoom/Pan) ve Föy SS Okuyucu (Ctrl+V)
+"""
+
+from __future__ import annotations
+
+import ctypes
+import html
+import io
+import json
+import os
+import sys
+import threading
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+from PIL import Image, ImageGrab
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QCursor,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QShortcut,
+)
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from kmap_solver import KMapResult, solve_and_render_kmap
+from logic_engine import (
+    ALL_GATE_TYPES,
+    MAX_OUTPUTS,
+    SynthesizedCircuit,
+    build_student_wiring_guide,
+    build_truth_table_latex,
+    evaluate_equations_to_table,
+    synthesize_from_truth_table,
+)
+from pdf_exporter import render_prelab_summary_pages, save_lossless_highres_pdf
+from schematic_renderer import (
+    LED_PALETTES,
+    RenderOptions,
+    create_contact_sheet,
+    export_simulide_sim1,
+    render_circuit_state,
+)
+from vision_ocr import detect_default_api_key, extract_logic_from_image
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+
+# Yüksek çözünürlüklü PDF ve PNG dışa aktarma çarpanı (300+ DPI keskinlik!)
+HI_DPI_EXPORT_SCALE = 2.6
+
+# Hazır 4-Bit BCD -> 7-Segment Gösterge Doğruluk Tablosu (0..9 rakamlar, 10..15 = 'X' Don't Care)
+BCD_7SEG_PATTERNS: Dict[str, List[str]] = {
+    "a": ["1", "0", "1", "1", "0", "1", "1", "1", "1", "1", "X", "X", "X", "X", "X", "X"],
+    "b": ["1", "1", "1", "1", "1", "0", "0", "1", "1", "1", "X", "X", "X", "X", "X", "X"],
+    "c": ["1", "1", "0", "1", "1", "1", "1", "1", "1", "1", "X", "X", "X", "X", "X", "X"],
+    "d": ["1", "0", "1", "1", "0", "1", "1", "0", "1", "1", "X", "X", "X", "X", "X", "X"],
+    "e": ["1", "0", "1", "0", "0", "0", "1", "0", "1", "0", "X", "X", "X", "X", "X", "X"],
+    "f": ["1", "0", "0", "0", "1", "1", "1", "0", "1", "1", "X", "X", "X", "X", "X", "X"],
+    "g": ["0", "0", "1", "1", "1", "1", "1", "0", "1", "1", "X", "X", "X", "X", "X", "X"],
+}
+
+
+def pil_to_qimage(pil_img: Image.Image) -> QImage:
+    rgb = pil_img.convert("RGBA")
+    data = rgb.tobytes("raw", "RGBA")
+    qimg = QImage(data, rgb.width, rgb.height, rgb.width * 4, QImage.Format.Format_RGBA8888)
+    return qimg.copy()
+
+
+def pil_to_qpixmap(pil_img: Image.Image) -> QPixmap:
+    return QPixmap.fromImage(pil_to_qimage(pil_img))
+
+
+def make_app_icon() -> QIcon:
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    grad = QLinearGradient(0, 0, 64, 64)
+    grad.setColorAt(0.0, QColor("#6366f1"))
+    grad.setColorAt(0.55, QColor("#3b82f6"))
+    grad.setColorAt(1.0, QColor("#06b6d4"))
+    p.setBrush(grad)
+    p.setPen(QPen(QColor(255, 255, 255, 70), 2))
+    p.drawRoundedRect(4, 4, 56, 56, 16, 16)
+
+    # Küçük NAND kapısı sembolü
+    p.setPen(QPen(Qt.GlobalColor.white, 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    path = QPainterPath()
+    path.moveTo(18, 20)
+    path.lineTo(31, 20)
+    path.arcTo(19, 20, 24, 24, 90, -180)
+    path.lineTo(18, 44)
+    path.closeSubpath()
+    p.drawPath(path)
+    p.drawEllipse(QPointF(47.5, 32.0), 3.2, 3.2)
+    p.drawLine(11, 26, 18, 26)
+    p.drawLine(11, 38, 18, 38)
+    p.drawLine(51, 32, 56, 32)
+    p.end()
+    return QIcon(pm)
+
+
+# ==============================================================================
+# ÖZEL AURORA GLASS BİLEŞENLERİ (MODERN TOGGLE SWITCH, PILL CHIP, ZOOM CANVAS)
+# ==============================================================================
+
+class AuroraCentralWidget(QWidget):
+    """Arka planda zarif uzay mavisi + mor/camgöbeği ambiyans ışığı (Aurora Glow) çizen ana zemin."""
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+
+        bg = QLinearGradient(0, 0, w, h)
+        bg.setColorAt(0.0, QColor("#060913"))
+        bg.setColorAt(0.5, QColor("#0a1020"))
+        bg.setColorAt(1.0, QColor("#070d19"))
+        p.fillRect(self.rect(), bg)
+
+        # Sol-üst İndigo Aurora Işığı
+        g1 = QRadialGradient(QPointF(w * 0.14, h * 0.08), max(w, h) * 0.45)
+        g1.setColorAt(0.0, QColor(99, 102, 241, 42))
+        g1.setColorAt(1.0, QColor(99, 102, 241, 0))
+        p.fillRect(self.rect(), g1)
+
+        # Sağ-alt Camgöbeği/Zümrüt Aurora Işığı
+        g2 = QRadialGradient(QPointF(w * 0.88, h * 0.90), max(w, h) * 0.48)
+        g2.setColorAt(0.0, QColor(6, 182, 212, 34))
+        g2.setColorAt(1.0, QColor(6, 182, 212, 0))
+        p.fillRect(self.rect(), g2)
+        p.end()
+
+
+class ModernToggleSwitch(QWidget):
+    """iOS / macOS tarzı yumuşak yuvarlak anahtar (eski kutu checkbox yerine!)."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, text: str, checked: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._checked = checked
+        self._text = text
+        self._hovered = False
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setFixedHeight(28)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, val: bool, emit_signal: bool = False) -> None:
+        if self._checked != bool(val):
+            self._checked = bool(val)
+            self.update()
+            if emit_signal:
+                self.toggled.emit(self._checked)
+
+    def enterEvent(self, _e) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _e) -> None:
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._checked = not self._checked
+            self.update()
+            self.toggled.emit(self._checked)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        sw_w, sw_h = 38.0, 20.0
+        sy = (self.height() - sw_h) / 2.0
+        track_rect = QRectF(2.0, sy, sw_w, sw_h)
+
+        if self._checked:
+            grad = QLinearGradient(2, sy, 2 + sw_w, sy)
+            grad.setColorAt(0.0, QColor("#6366f1"))
+            grad.setColorAt(1.0, QColor("#06b6d4"))
+            p.setBrush(grad)
+            p.setPen(Qt.PenStyle.NoPen)
+        else:
+            p.setBrush(QColor("#26344d" if self._hovered else "#1b263b"))
+            p.setPen(QPen(QColor("#334666"), 1.0))
+
+        p.drawRoundedRect(track_rect, sw_h / 2.0, sw_h / 2.0)
+
+        knob_r = 7.5
+        kx = (2.0 + sw_w - knob_r - 3.0) if self._checked else (2.0 + knob_r + 3.0)
+        ky = sy + sw_h / 2.0
+        p.setBrush(QColor("#ffffff"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QPointF(kx, ky), knob_r, knob_r)
+
+        p.setPen(QColor("#f1f5f9" if (self._checked or self._hovered) else "#cbd5e1"))
+        f = QFont("Segoe UI", 9)
+        if self._checked:
+            f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        p.drawText(
+            QRectF(sw_w + 11, 0, self.width() - sw_w - 12, self.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._text,
+        )
+        p.end()
+
+
+class GatePillButton(QPushButton):
+    """Lojik kapı seçimi için parlayan modern kapsül buton."""
+
+    def __init__(self, gate_name: str, checked: bool = False) -> None:
+        super().__init__(gate_name)
+        self.gate_name = gate_name
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setFixedHeight(32)
+        self._refresh_label()
+        self.toggled.connect(lambda _: self._refresh_label())
+
+    def _refresh_label(self) -> None:
+        self.setText(f"✓ {self.gate_name}" if self.isChecked() else self.gate_name)
+        self.setProperty("gateOn", "true" if self.isChecked() else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class InteractiveCanvasWidget(QWidget):
+    """
+    Fare tekerleği ile yakınlaştırma (Zoom), sürükleyerek kaydırma (Pan) ve
+    piksel-hassasiyetli sol/sağ tıklama destekleyen pürüzsüz görsel tuvali.
+    """
+
+    leftClickedLogical = pyqtSignal(float, float)
+    rightClickedLogical = pyqtSignal(float, float)
+
+    def __init__(self, placeholder: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._pil_img: Optional[Image.Image] = None
+        self._pixmap: Optional[QPixmap] = None
+        self._zoom: float = 1.0  # 1.0 = Pencereye tam sığdır (Fit)
+        self._pan = QPointF(0.0, 0.0)
+        self._dragging = False
+        self._drag_start = QPointF(0.0, 0.0)
+        self._moved_dist = 0.0
+        self._placeholder = placeholder
+        self._draw_rect = QRectF(0, 0, 1, 1)
+        self.setMouseTracking(True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_pil_image(self, img: Optional[Image.Image], reset_view: bool = False) -> None:
+        self._pil_img = img
+        self._pixmap = pil_to_qpixmap(img) if img is not None else None
+        if reset_view:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def zoom_by(self, factor: float) -> None:
+        self._zoom = max(0.5, min(4.0, self._zoom * factor))
+        if abs(self._zoom - 1.0) < 0.05:
+            self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def reset_zoom(self) -> None:
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta > 0:
+            self.zoom_by(1.15)
+        elif delta < 0:
+            self.zoom_by(1.0 / 1.15)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+            self._dragging = True
+            self._drag_start = event.position()
+            self._moved_dist = 0.0
+        elif event.button() == Qt.MouseButton.RightButton:
+            lx, ly = self._to_logical(event.position())
+            if lx is not None:
+                self.rightClickedLogical.emit(lx, ly)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            delta = event.position() - self._drag_start
+            self._moved_dist += abs(delta.x()) + abs(delta.y())
+            if self._zoom > 1.02 or event.buttons() & Qt.MouseButton.MiddleButton:
+                self._pan += delta
+                self.setCursor(QCursor(Qt.CursorShape.ClosedHandCursor))
+                self.update()
+            self._drag_start = event.position()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._dragging:
+            self._dragging = False
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            if self._moved_dist < 6.0:
+                lx, ly = self._to_logical(event.position())
+                if lx is not None:
+                    self.leftClickedLogical.emit(lx, ly)
+        elif event.button() == Qt.MouseButton.MiddleButton:
+            self._dragging = False
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+
+    def _to_logical(self, pos: QPointF) -> Tuple[Optional[float], Optional[float]]:
+        if self._pixmap is None or self._draw_rect.width() <= 1:
+            return None, None
+        if not self._draw_rect.contains(pos):
+            return None, None
+        rx = (pos.x() - self._draw_rect.left()) / self._draw_rect.width()
+        ry = (pos.y() - self._draw_rect.top()) / self._draw_rect.height()
+        return rx * self._pixmap.width(), ry * self._pixmap.height()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+
+        # Yuvarlatılmış koyu stüdyo tuval çerçevesi
+        r = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(r, 14.0, 14.0)
+        p.setClipPath(clip)
+
+        bg = QLinearGradient(0, 0, 0, self.height())
+        bg.setColorAt(0.0, QColor("#0b1222"))
+        bg.setColorAt(1.0, QColor("#080e1b"))
+        p.fillRect(r, bg)
+
+        if self._pixmap is not None and not self._pixmap.isNull():
+            pad = 16.0
+            aw = max(40.0, self.width() - 2 * pad)
+            ah = max(40.0, self.height() - 2 * pad)
+            iw, ih = float(self._pixmap.width()), float(self._pixmap.height())
+            fit_scale = min(aw / iw, ah / ih)
+            eff_scale = fit_scale * self._zoom
+            dw, dh = iw * eff_scale, ih * eff_scale
+            dx = (self.width() - dw) / 2.0 + self._pan.x()
+            dy = (self.height() - dh) / 2.0 + self._pan.y()
+            self._draw_rect = QRectF(dx, dy, dw, dh)
+
+            # Görselin arkasına hafif yumuşak gölge
+            shadow_r = QRectF(dx - 3, dy + 4, dw + 6, dh + 6)
+            p.setBrush(QColor(0, 0, 0, 95))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(shadow_r, 10.0, 10.0)
+
+            img_clip = QPainterPath()
+            img_clip.addRoundedRect(self._draw_rect, 8.0, 8.0)
+            p.save()
+            p.setClipPath(img_clip)
+            p.drawPixmap(self._draw_rect, self._pixmap, QRectF(0, 0, iw, ih))
+            p.restore()
+
+            # Yakınlaştırma göstergesi (sağ üst köşede şık yarı-saydam kapsül)
+            if abs(self._zoom - 1.0) > 0.03:
+                z_txt = f"🔍 %{int(round(self._zoom * 100))}"
+                z_box = QRectF(self.width() - 88, 12, 76, 24)
+                p.setBrush(QColor(15, 23, 42, 210))
+                p.setPen(QPen(QColor(99, 102, 241, 160), 1))
+                p.drawRoundedRect(z_box, 12, 12)
+                p.setPen(QColor("#e2e8f0"))
+                p.setFont(QFont("Segoe UI Semibold", 8))
+                p.drawText(z_box, Qt.AlignmentFlag.AlignCenter, z_txt)
+        else:
+            p.setPen(QColor("#64748b"))
+            p.setFont(QFont("Segoe UI", 11))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, self._placeholder)
+
+        p.setClipping(False)
+        p.setPen(QPen(QColor(148, 163, 184, 38), 1.2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 14.0, 14.0)
+        p.end()
+
+
+# ==============================================================================
+# GLOBAL AURORA GLASS QSS STİL ŞABLONU
+# ==============================================================================
+
+STUDIO_QSS = """
+QMainWindow {
+    background-color: #060913;
+    color: #f8fafc;
+    font-family: 'Segoe UI';
+}
+QFrame#TopHeaderCard {
+    background-color: rgba(15, 23, 42, 225);
+    border: 1px solid rgba(148, 163, 184, 42);
+    border-radius: 16px;
+}
+QFrame#GlassPanel {
+    background-color: rgba(15, 23, 42, 215);
+    border: 1px solid rgba(148, 163, 184, 38);
+    border-radius: 16px;
+}
+QFrame#SubGlassCard {
+    background-color: rgba(22, 33, 58, 190);
+    border: 1px solid rgba(99, 102, 241, 45);
+    border-radius: 12px;
+}
+QFrame#SegmentedBar {
+    background-color: rgba(9, 14, 26, 230);
+    border: 1px solid rgba(148, 163, 184, 38);
+    border-radius: 13px;
+}
+QLabel {
+    color: #f1f5f9;
+    background: transparent;
+}
+QLineEdit, QPlainTextEdit {
+    background-color: rgba(8, 13, 25, 235);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 48);
+    border-radius: 9px;
+    padding: 5px 9px;
+    selection-background-color: #6366f1;
+}
+QLineEdit:focus, QPlainTextEdit:focus {
+    border: 1px solid #6366f1;
+    background-color: rgba(11, 18, 35, 250);
+}
+QComboBox {
+    background-color: rgba(8, 13, 25, 235);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 48);
+    border-radius: 9px;
+    padding: 5px 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QComboBox:hover {
+    border: 1px solid #6366f1;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0f172a;
+    color: #f8fafc;
+    border: 1px solid #334155;
+    selection-background-color: #4f46e5;
+    selection-color: #ffffff;
+    outline: 0;
+    padding: 4px;
+}
+/* Birincil Gradyan Butonlar */
+QPushButton#BtnViolet {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8b5cf6, stop:1 #6366f1);
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-weight: 600;
+    font-size: 9pt;
+}
+QPushButton#BtnViolet:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #9d71f9, stop:1 #7577f5);
+}
+QPushButton#BtnBlue {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3b82f6, stop:1 #0284c7);
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
+    padding: 7px 14px;
+    font-weight: 600;
+    font-size: 9pt;
+}
+QPushButton#BtnBlue:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #60a5fa, stop:1 #0ea5e9);
+}
+QPushButton#BtnEmerald {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #059669);
+    color: #ffffff;
+    border: none;
+    border-radius: 11px;
+    padding: 9px 16px;
+    font-weight: 700;
+    font-size: 9.5pt;
+}
+QPushButton#BtnEmerald:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #34d399, stop:1 #10b981);
+}
+QPushButton#BtnEmerald:disabled {
+    background: #1e293b;
+    color: #64748b;
+}
+QPushButton#BtnGhost {
+    background-color: rgba(30, 41, 59, 195);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 38);
+    border-radius: 8px;
+    padding: 4px 7px;
+    font-weight: 600;
+    font-size: 8.2pt;
+}
+QPushButton#BtnGhost:hover {
+    background-color: rgba(59, 130, 246, 170);
+    border: 1px solid #60a5fa;
+    color: #ffffff;
+}
+/* Kapı Seçim Kapsülleri */
+QPushButton[gateOn="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #4f46e5, stop:1 #0284c7);
+    color: #ffffff;
+    border: 1px solid #60a5fa;
+    border-radius: 9px;
+    font-weight: 700;
+    font-size: 8.5pt;
+}
+QPushButton[gateOn="false"] {
+    background-color: rgba(15, 23, 42, 200);
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 35);
+    border-radius: 9px;
+    font-weight: 600;
+    font-size: 8.5pt;
+}
+QPushButton[gateOn="false"]:hover {
+    background-color: rgba(30, 41, 59, 240);
+    color: #f1f5f9;
+}
+/* Sekme Kapsülleri */
+QPushButton[segActive="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #3b82f6);
+    color: #ffffff;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-weight: 700;
+    font-size: 9.5pt;
+}
+QPushButton[segActive="false"] {
+    background: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 9px;
+    padding: 7px 14px;
+    font-weight: 600;
+    font-size: 9.5pt;
+}
+QPushButton[segActive="false"]:hover {
+    background-color: rgba(30, 41, 59, 160);
+    color: #f1f5f9;
+}
+/* Modern Doğruluk Tablosu */
+QTableWidget {
+    background-color: rgba(8, 13, 25, 235);
+    alternate-background-color: rgba(15, 23, 42, 220);
+    color: #e2e8f0;
+    gridline-color: rgba(148, 163, 184, 24);
+    border: 1px solid rgba(148, 163, 184, 38);
+    border-radius: 12px;
+    selection-background-color: rgba(79, 70, 229, 185);
+    selection-color: #ffffff;
+    font-family: 'Consolas';
+    font-size: 10pt;
+}
+QHeaderView::section {
+    background-color: #131e35;
+    color: #93c5fd;
+    border: none;
+    border-bottom: 1px solid rgba(99, 102, 241, 90);
+    border-right: 1px solid rgba(148, 163, 184, 22);
+    padding: 6px 4px;
+    font-family: 'Segoe UI Semibold';
+    font-size: 8.5pt;
+}
+QTextBrowser {
+    background-color: rgba(8, 13, 25, 235);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 38);
+    border-radius: 12px;
+    padding: 8px;
+}
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+QSplitter::handle {
+    background-color: rgba(148, 163, 184, 18);
+    width: 5px;
+    margin: 6px 1px;
+    border-radius: 2px;
+}
+QSplitter::handle:hover {
+    background-color: rgba(99, 102, 241, 140);
+}
+/* İnce Modern Kaydırma Çubukları */
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: rgba(148, 163, 184, 75);
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: rgba(99, 102, 241, 180);
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 2px;
+}
+QScrollBar::handle:horizontal {
+    background: rgba(148, 163, 184, 75);
+    min-width: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: rgba(99, 102, 241, 180);
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+"""
+
+
+# ==============================================================================
+# PRE-LAB VE KURULUM REHBERİ İÇİN ZENGİN RENKLİ HTML BİÇİMLENDİRİCİ
+# ==============================================================================
+
+def _format_rich_report_html(raw_text: str, accent_hex: str = "#6366f1") -> str:
+    body_lines: List[str] = []
+    for ln in raw_text.splitlines():
+        esc = html.escape(ln)
+        s = ln.strip()
+        if s.startswith("==="):
+            continue
+        if "PRE-LAB KARNAUGH" in s or "ÖĞRENCİ ADIM ADIM" in s or "HAZIR LaTeX" in s:
+            body_lines.append(
+                f"<div style='background:rgba(99,102,241,0.18); border-left:4px solid {accent_hex}; "
+                f"padding:8px 12px; margin:8px 0 6px 0; border-radius:6px; font-family:Segoe UI Semibold; "
+                f"font-size:10pt; color:#f8fafc;'>{esc}</div>"
+            )
+        elif s.startswith(("\\begin", "\\end", "\\hline", "\\caption", "\\label")):
+            body_lines.append(
+                f"<div style='color:#c084fc; font-weight:bold; white-space:pre-wrap;'>{esc}</div>"
+            )
+        elif s.startswith(("1)", "2)", "3)", "4)", "5)", "6)")):
+            body_lines.append(
+                f"<div style='margin-top:8px; font-family:Segoe UI Semibold; font-size:9.5pt; color:#93c5fd;'>{esc}</div>"
+            )
+        elif s.startswith("★"):
+            body_lines.append(
+                f"<div style='background:rgba(16,185,129,0.13); border:1px solid rgba(16,185,129,0.35); "
+                f"padding:5px 10px; margin:4px 0; border-radius:6px; color:#6ee7b7; font-weight:bold;'>{esc}</div>"
+            )
+        elif s.startswith("●"):
+            body_lines.append(
+                f"<div style='margin-top:6px; color:#fcd34d; font-weight:bold;'>{esc}</div>"
+            )
+        elif s.startswith("[") and "NOLU KAPI" in s:
+            body_lines.append(
+                f"<div style='margin-top:6px; color:#38bdf8; font-weight:bold;'>{esc}</div>"
+            )
+        elif not s:
+            body_lines.append("<div style='height:5px;'></div>")
+        else:
+            body_lines.append(f"<div style='color:#cbd5e1; white-space:pre-wrap;'>{esc}</div>")
+
+    return (
+        "<div style='font-family:Consolas, Segoe UI; font-size:9.5pt; line-height:1.42;'>"
+        + "".join(body_lines)
+        + "</div>"
+    )
+
+
+# ==============================================================================
+# ANA PENCERE (LOGIC LAB STUDIO PRO v3.0)
+# ==============================================================================
+
+class LogicLabStudioWindow(QMainWindow):
+    ocrFinished = pyqtSignal(object, object)
+    exportFinished = pyqtSignal(bool, str, int)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Logic Lab Studio PRO — 6-Bit K-Map Çözücü, Çoklu Çıkış Sentezi & 300-DPI Rapor Üretici")
+        self.setWindowIcon(make_app_icon())
+        self.resize(1540, 920)
+        self.setMinimumSize(1200, 740)
+
+        self.cfg = self._load_config()
+
+        # Durum değişkenleri (Varsayılan: 4 girişli klasik Pre-Lab örneği)
+        self.input_names: List[str] = ["A", "B", "C", "D"]
+        self.input_modes: Dict[str, str] = {v: "switch" for v in self.input_names}
+        self.output_names: List[str] = ["F"]
+        self.table_outputs: Dict[str, List[str]] = {
+            "F": ["1", "1", "1", "0", "0", "1", "0", "1", "1", "0", "1", "0", "0", "1", "0", "X"]
+        }
+        self.selected_rows: Set[int] = set(range(16))
+        self.current_row: int = 5
+        self.circuit: Optional[SynthesizedCircuit] = None
+
+        self.active_tab: str = "schematic"
+        self.active_kmap_output: str = "F"
+        self.kmap_results: Dict[str, KMapResult] = {}
+
+        self.current_pil_image: Optional[Image.Image] = None
+        self.current_hitboxes: Dict[str, Tuple[int, int, int, int]] = {}
+        self.kmap_pil_image: Optional[Image.Image] = None
+        self.kmap_cell_hitboxes: Dict[int, Tuple[int, int, int, int]] = {}
+
+        self._updating_table = False
+        self._raw_prelab_text = ""
+        self._raw_guide_text = ""
+
+        self._autoplay_timer = QTimer(self)
+        self._autoplay_timer.setInterval(750)
+        self._autoplay_timer.timeout.connect(lambda: self._step_state(1))
+
+        self.ocrFinished.connect(self._apply_ocr_result)
+        self.exportFinished.connect(self._on_export_finished)
+
+        self._build_ui()
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+        # Kısayol: Pencerenin herhangi bir yerinde Ctrl+V ile SS okuma
+        self._paste_shortcut = QShortcut(QKeySequence("Ctrl+V"), self)
+        self._paste_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._paste_shortcut.activated.connect(self._smart_ctrl_v)
+
+        self._apply_win11_dark_titlebar()
+
+    def _apply_win11_dark_titlebar(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            hwnd = int(self.winId())
+            val = ctypes.c_int(1)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+        except Exception:
+            pass
+
+    def _load_config(self) -> dict:
+        defaults = {
+            "gemini_api_key": detect_default_api_key(),
+            "last_export_dir": str(Path.home() / "Desktop"),
+        }
+        if CONFIG_PATH.is_file():
+            try:
+                loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
+                    if not defaults.get("gemini_api_key"):
+                        defaults["gemini_api_key"] = detect_default_api_key()
+            except Exception:
+                pass
+        return defaults
+
+    def _save_config(self) -> None:
+        try:
+            self.cfg["gemini_api_key"] = self.api_key_edit.text().strip()
+            CONFIG_PATH.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _set_status(self, text: str, color: str = "#10b981") -> None:
+        self.status_badge.setText(text)
+        self.status_badge.setStyleSheet(
+            f"background-color: rgba(15,23,42,200); color: {color}; "
+            f"border: 1px solid {color}; border-radius: 11px; padding: 3px 10px; font-weight: 600; font-size: 8.5pt;"
+        )
+        self.status_badge.setVisible(bool(text))
+
+    # ==========================================================================
+    # AURORA GLASS ARAYÜZ İNŞASI
+    # ==========================================================================
+
+    def _build_ui(self) -> None:
+        central = AuroraCentralWidget()
+        self.setCentralWidget(central)
+        root_lay = QVBoxLayout(central)
+        root_lay.setContentsMargins(14, 12, 14, 12)
+        root_lay.setSpacing(10)
+
+        # --- ÜST KOMUT & FÖY OKUMA BARI ---
+        top_card = QFrame()
+        top_card.setObjectName("TopHeaderCard")
+        top_lay = QHBoxLayout(top_card)
+        top_lay.setContentsMargins(16, 10, 16, 10)
+        top_lay.setSpacing(12)
+
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(make_app_icon().pixmap(40, 40))
+        top_lay.addWidget(icon_lbl)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        t_row = QHBoxLayout()
+        t_row.setSpacing(8)
+        lbl_main = QLabel("Logic Lab Studio")
+        lbl_main.setStyleSheet("font-size: 15pt; font-weight: 700; color: #f8fafc;")
+        t_row.addWidget(lbl_main)
+
+        pro_pill = QLabel("PRO 3.0")
+        pro_pill.setStyleSheet(
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #6366f1,stop:1 #06b6d4); "
+            "color: white; font-size: 8pt; font-weight: 700; padding: 2px 8px; border-radius: 8px;"
+        )
+        t_row.addWidget(pro_pill)
+        t_row.addStretch()
+        title_box.addLayout(t_row)
+
+        lbl_sub = QLabel(
+            "6-Bit Karnaugh Çözücü & Pre-Lab Motoru  •  12 Çıkışlı Kapı Sentezi  •  300-DPI Kayıpsız PDF & SimulIDE Üretici"
+        )
+        lbl_sub.setStyleSheet("font-size: 8.8pt; color: #94a3b8;")
+        title_box.addWidget(lbl_sub)
+        top_lay.addLayout(title_box, 1)
+
+        self.status_badge = QLabel("")
+        self.status_badge.setVisible(False)
+        top_lay.addWidget(self.status_badge)
+
+        btn_paste = QPushButton("📋 Panodan SS Yapıştır (Ctrl+V)")
+        btn_paste.setObjectName("BtnViolet")
+        btn_paste.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_paste.clicked.connect(self.paste_screenshot_from_clipboard)
+        top_lay.addWidget(btn_paste)
+
+        btn_open_img = QPushButton("📂 Föy Görseli Seç...")
+        btn_open_img.setObjectName("BtnBlue")
+        btn_open_img.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_open_img.clicked.connect(self.upload_screenshot_file)
+        top_lay.addWidget(btn_open_img)
+
+        key_lbl = QLabel("SS Okuma Key (Opsiyonel):")
+        key_lbl.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
+        top_lay.addWidget(key_lbl)
+
+        self.api_key_edit = QLineEdit(self.cfg.get("gemini_api_key", ""))
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("Sadece fotoğraftan okumak için")
+        self.api_key_edit.setToolTip("Uygulamanın tüm özellikleri API anahtarı olmadan çalışır. Sadece Ctrl+V ile ekran görüntüsünden tablo okumak istersen gerekir.")
+        self.api_key_edit.setFixedWidth(165)
+        top_lay.addWidget(self.api_key_edit)
+
+        root_lay.addWidget(top_card)
+
+        # --- ESNEK 3 SÜTUNLU SPLITTER (SOL KONTROLLER | ORTA TABLO | SAĞ STÜDYO) ---
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._build_middle_panel())
+        splitter.addWidget(self._build_right_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 0)
+        splitter.setStretchFactor(2, 1)
+        splitter.setSizes([465, 345, 730])
+
+        root_lay.addWidget(splitter, 1)
+
+    def _make_section_title(self, num: str, title: str) -> QHBoxLayout:
+        lay = QHBoxLayout()
+        lay.setSpacing(7)
+        badge = QLabel(num)
+        badge.setFixedSize(20, 20)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setStyleSheet(
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #6366f1,stop:1 #3b82f6); "
+            "color: white; font-size: 8.5pt; font-weight: 700; border-radius: 6px;"
+        )
+        lay.addWidget(badge)
+        lbl = QLabel(title)
+        lbl.setStyleSheet("font-size: 9.8pt; font-weight: 700; color: #f8fafc;")
+        lay.addWidget(lbl)
+        lay.addStretch()
+        return lay
+
+    def _build_left_panel(self) -> QFrame:
+        outer = QFrame()
+        outer.setObjectName("GlassPanel")
+        outer.setMinimumWidth(420)
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(4, 4, 4, 4)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        host = QWidget()
+        host.setStyleSheet("background: transparent;")
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(10)
+
+        # 1. Giriş / Çoklu Çıkış Yapısı
+        lay.addLayout(self._make_section_title("1", "Giriş (1–6 Bit) & Çoklu Çıkış (1–12)"))
+
+        combo_row = QHBoxLayout()
+        combo_row.setSpacing(6)
+        self.num_vars_combo = QComboBox()
+        self.num_vars_combo.addItems([
+            "1 Bit (2 Durum)",
+            "2 Bit (4 Durum)",
+            "3 Bit (8 Durum)",
+            "4 Bit (16 Durum)",
+            "5 Bit (32 Durum)",
+            "6 Bit (64 Durum)",
+        ])
+        self.num_vars_combo.setCurrentIndex(3)
+        self.num_vars_combo.currentIndexChanged.connect(self._on_num_vars_changed)
+        combo_row.addWidget(self.num_vars_combo, 1)
+
+        self.num_outs_combo = QComboBox()
+        self.num_outs_combo.addItems([f"{k} Çıkış" for k in range(1, MAX_OUTPUTS + 1)])
+        self.num_outs_combo.setCurrentIndex(0)
+        self.num_outs_combo.currentIndexChanged.connect(self._on_num_outs_changed)
+        combo_row.addWidget(self.num_outs_combo, 1)
+        lay.addLayout(combo_row)
+
+        io_grid = QGridLayout()
+        io_grid.setHorizontalSpacing(6)
+        io_grid.setVerticalSpacing(5)
+        lbl_in = QLabel("Girişler:")
+        lbl_in.setStyleSheet("color:#94a3b8; font-size:8.5pt;")
+        self.in_names_edit = QLineEdit("A, B, C, D")
+        self.in_names_edit.setFont(QFont("Consolas", 9))
+
+        lbl_out = QLabel("Çıkışlar:")
+        lbl_out.setStyleSheet("color:#94a3b8; font-size:8.5pt;")
+        self.out_names_edit = QLineEdit("F")
+        self.out_names_edit.setFont(QFont("Consolas", 9))
+
+        btn_apply_io = QPushButton("Uygula")
+        btn_apply_io.setObjectName("BtnViolet")
+        btn_apply_io.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_apply_io.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        btn_apply_io.clicked.connect(self._apply_io_names)
+
+        io_grid.addWidget(lbl_in, 0, 0)
+        io_grid.addWidget(self.in_names_edit, 0, 1)
+        io_grid.addWidget(lbl_out, 1, 0)
+        io_grid.addWidget(self.out_names_edit, 1, 1)
+        io_grid.addWidget(btn_apply_io, 0, 2, 2, 1)
+        lay.addLayout(io_grid)
+
+        # Hızlı Şablon Kapsülleri
+        tpl_row = QHBoxLayout()
+        tpl_row.setSpacing(4)
+        for lbl, mode in [
+            ("1 Çıkış", "single"),
+            ("Toplayıcı", "adder"),
+            ("4-Bit Gray", "quad"),
+            ("7-Segment (a..g)", "7seg"),
+        ]:
+            b = QPushButton(lbl)
+            b.setObjectName("BtnGhost")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, m=mode: self._apply_quick_template(m))
+            tpl_row.addWidget(b)
+        lay.addLayout(tpl_row)
+
+        # 2. Denklem & Minterm Editörü
+        lay.addLayout(self._make_section_title("2", "Boolean Denklemi veya Minterm"))
+        hint_eq = QLabel("Örn: F1 = m(1,3,7)+d(2)  ;  F2 = A'B + CD  (12 çıkışa kadar)")
+        hint_eq.setStyleSheet("color:#94a3b8; font-size:8pt;")
+        lay.addWidget(hint_eq)
+
+        self.eq_edit = QPlainTextEdit()
+        self.eq_edit.setFont(QFont("Consolas", 9))
+        self.eq_edit.setFixedHeight(78)
+        lay.addWidget(self.eq_edit)
+
+        btn_synth_eq = QPushButton("⚡ Denklemlerden Tablo, K-Map ve Devre Üret")
+        btn_synth_eq.setObjectName("BtnBlue")
+        btn_synth_eq.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_synth_eq.clicked.connect(self.apply_equation_input)
+        lay.addWidget(btn_synth_eq)
+
+        # 3. İzin Verilen Kapılar (Parlayan Kapsül Butonlar!)
+        lay.addLayout(self._make_section_title("3", "Kullanılacak Lojik Kapılar (Sen Seç)"))
+
+        gate_card = QFrame()
+        gate_card.setObjectName("SubGlassCard")
+        g_lay = QVBoxLayout(gate_card)
+        g_lay.setContentsMargins(10, 9, 10, 9)
+        g_lay.setSpacing(7)
+
+        g_grid = QGridLayout()
+        g_grid.setSpacing(6)
+        self.gate_buttons: Dict[str, GatePillButton] = {}
+        default_on = {"AND", "OR", "NOT"}
+        for idx, gname in enumerate(ALL_GATE_TYPES):
+            gb = GatePillButton(gname, checked=(gname in default_on))
+            gb.clicked.connect(lambda _: self.resynthesize_and_render())
+            self.gate_buttons[gname] = gb
+            g_grid.addWidget(gb, idx // 4, idx % 4)
+        g_lay.addLayout(g_grid)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        for label, gset in [
+            ("AND+OR+NOT", {"AND", "OR", "NOT"}),
+            ("Sadece NAND", {"NAND"}),
+            ("Sadece NOR", {"NOR"}),
+            ("XOR Dahil", {"AND", "OR", "NOT", "XOR"}),
+        ]:
+            pb = QPushButton(label)
+            pb.setObjectName("BtnGhost")
+            pb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            pb.clicked.connect(lambda _=False, gs=gset: self._set_gate_preset(gs))
+            preset_row.addWidget(pb)
+        g_lay.addLayout(preset_row)
+
+        self.sw_two_input = ModernToggleSwitch("Kapıları en fazla 2 girişli (74xx entegre) kullan", False)
+        self.sw_two_input.toggled.connect(lambda _: self.resynthesize_and_render())
+        g_lay.addWidget(self.sw_two_input)
+        lay.addWidget(gate_card)
+
+        # 4. SimulIDE Görünüm & Giriş Bazlı Eleman Seçenekleri
+        lay.addLayout(self._make_section_title("4", "Devre Elemanları & SimulIDE Ayarları"))
+
+        in_mode_card = QFrame()
+        in_mode_card.setObjectName("SubGlassCard")
+        im_lay = QVBoxLayout(in_mode_card)
+        im_lay.setContentsMargins(10, 8, 10, 9)
+        im_lay.setSpacing(6)
+
+        im_hdr = QHBoxLayout()
+        im_hdr.setSpacing(5)
+        im_lbl = QLabel("Giriş Türleri (Tek Tek Seç):")
+        im_lbl.setStyleSheet("color:#e2e8f0; font-size:8.6pt; font-weight:700;")
+        im_hdr.addWidget(im_lbl)
+        im_hdr.addStretch()
+
+        btn_all_spdt = QPushButton("Tümü SPDT")
+        btn_all_spdt.setObjectName("BtnGhost")
+        btn_all_spdt.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_all_spdt.clicked.connect(lambda: self._set_all_input_modes("switch"))
+        im_hdr.addWidget(btn_all_spdt)
+
+        btn_all_pb = QPushButton("Tümü Push")
+        btn_all_pb.setObjectName("BtnGhost")
+        btn_all_pb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_all_pb.clicked.connect(lambda: self._set_all_input_modes("push_button"))
+        im_hdr.addWidget(btn_all_pb)
+        im_lay.addLayout(im_hdr)
+
+        im_sub = QLabel("Kapsüle tıkla veya şemada sağ tıkla: 🔀 SPDT ↔ 🔘 Push + 1kΩ")
+        im_sub.setWordWrap(True)
+        im_sub.setStyleSheet("color:#94a3b8; font-size:7.8pt;")
+        im_lay.addWidget(im_sub)
+
+        self.input_modes_host = QWidget()
+        self.input_modes_grid = QGridLayout(self.input_modes_host)
+        self.input_modes_grid.setContentsMargins(0, 0, 0, 0)
+        self.input_modes_grid.setSpacing(6)
+        im_lay.addWidget(self.input_modes_host)
+        lay.addWidget(in_mode_card)
+
+        comp_grid = QGridLayout()
+        comp_grid.setSpacing(6)
+        l2 = QLabel("Çıkış LED Rengi:")
+        l2.setStyleSheet("color:#94a3b8; font-size:8.5pt;")
+        self.led_color_combo = QComboBox()
+        self.led_color_combo.addItems([f"{c} LED (330 Ω + GND)" for c in LED_PALETTES.keys()])
+        self.led_color_combo.currentIndexChanged.connect(lambda _: self.render_current_state())
+
+        comp_grid.addWidget(l2, 0, 0)
+        comp_grid.addWidget(self.led_color_combo, 0, 1)
+        lay.addLayout(comp_grid)
+
+        self.sw_chrome = ModernToggleSwitch("SimulIDE üst çubuğu ve bileşen ağacını göster", False)
+        self.sw_chrome.toggled.connect(lambda _: self.render_current_state())
+        lay.addWidget(self.sw_chrome)
+
+        self.sw_anim = ModernToggleSwitch("Canlı voltaj kablo renkleri (5V Kırmızı / 0V Mavi)", False)
+        self.sw_anim.toggled.connect(lambda _: self.render_current_state())
+        lay.addWidget(self.sw_anim)
+
+        self.sw_banner = ModernToggleSwitch("Alt şeritte durum numarası ve özeti göster", False)
+        self.sw_banner.toggled.connect(lambda _: self.render_current_state())
+        lay.addWidget(self.sw_banner)
+
+        lay.addStretch(1)
+        scroll.setWidget(host)
+        outer_lay.addWidget(scroll)
+        return outer
+
+    def _build_middle_panel(self) -> QFrame:
+        mid = QFrame()
+        mid.setObjectName("GlassPanel")
+        mid.setMinimumWidth(335)
+        lay = QVBoxLayout(mid)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        lbl_t = QLabel("Doğruluk Tablosu (Truth Table)")
+        lbl_t.setStyleSheet("font-size: 10.5pt; font-weight: 700; color: #f8fafc;")
+        hdr.addWidget(lbl_t)
+        hdr.addStretch()
+
+        self.sel_count_lbl = QLabel("Seçili: 16/16")
+        self.sel_count_lbl.setStyleSheet(
+            "background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.4); "
+            "border-radius: 9px; padding: 2px 9px; font-weight: 700; font-size: 8.5pt;"
+        )
+        hdr.addWidget(self.sel_count_lbl)
+        lay.addLayout(hdr)
+
+        sub_hint = QLabel("• 'SS' hücresine tıkla: SS alınacak durumları seç/kaldır\n• Çıkış hücresine tıkla: 0 → 1 → X döndür")
+        sub_hint.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
+        lay.addWidget(sub_hint)
+
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(5)
+        for txt, mode in [("Tümünü Seç", "all"), ("Çıkışı 1 Olanlar", "ones"), ("Temizle", "none")]:
+            b = QPushButton(txt)
+            b.setObjectName("BtnGhost")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(lambda _=False, m=mode: self._select_rows_preset(m))
+            sel_row.addWidget(b)
+        lay.addLayout(sel_row)
+
+        self.table = QTableWidget()
+        self.table.setAlternatingRowColors(True)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
+        self.table.cellClicked.connect(self._on_table_cell_clicked)
+        self.table.currentCellChanged.connect(self._on_table_row_changed)
+        lay.addWidget(self.table, 1)
+
+        # Doğrudan Overleaf / Rapor İçin LaTeX Tabular Kopyalama Barı
+        latex_row = QHBoxLayout()
+        latex_row.setSpacing(6)
+        btn_ltx_tab = QPushButton("📋 LaTeX Tabular Kopyala")
+        btn_ltx_tab.setObjectName("BtnViolet")
+        btn_ltx_tab.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ltx_tab.setToolTip("Doğruluk tablosunun saf \\begin{tabular}...\\end{tabular} LaTeX kodunu kopyalar.")
+        btn_ltx_tab.clicked.connect(lambda: self._copy_latex_table(wrap_env=False))
+        latex_row.addWidget(btn_ltx_tab, 1)
+
+        btn_ltx_full = QPushButton("📐 Tam LaTeX (table)")
+        btn_ltx_full.setObjectName("BtnGhost")
+        btn_ltx_full.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_ltx_full.setToolTip("\\begin{table} + \\caption + Boolean denklemleri ile tam LaTeX kodunu kopyalar.")
+        btn_ltx_full.clicked.connect(lambda: self._copy_latex_table(wrap_env=True))
+        latex_row.addWidget(btn_ltx_full)
+        lay.addLayout(latex_row)
+
+        return mid
+
+    def _build_right_panel(self) -> QFrame:
+        right = QFrame()
+        right.setObjectName("GlassPanel")
+        lay = QVBoxLayout(right)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(9)
+
+        # 1) Segmented Sekme Çubuğu
+        seg_bar = QFrame()
+        seg_bar.setObjectName("SegmentedBar")
+        seg_lay = QHBoxLayout(seg_bar)
+        seg_lay.setContentsMargins(5, 5, 5, 5)
+        seg_lay.setSpacing(6)
+
+        self.tab_btns: Dict[str, QPushButton] = {}
+        for key, label in [
+            ("schematic", "🔌 SimulIDE Devre Şeması"),
+            ("kmap", "🗺️ Karnaugh Haritası (6-Bit K-Map)"),
+            ("prelab", "📝 Pre-Lab Çözüm && 1→2→3 Kurulum"),
+        ]:
+            b = QPushButton(label)
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.setProperty("segActive", "true" if key == "schematic" else "false")
+            b.clicked.connect(lambda _=False, k=key: self._switch_tab(k))
+            seg_lay.addWidget(b, 1)
+            self.tab_btns[key] = b
+
+        lay.addWidget(seg_bar)
+
+        # 2) Canlı Sentez Özeti Cam Kartı
+        info_card = QFrame()
+        info_card.setObjectName("SubGlassCard")
+        ic_lay = QVBoxLayout(info_card)
+        ic_lay.setContentsMargins(12, 8, 12, 8)
+        ic_lay.setSpacing(2)
+
+        self.lbl_sop_eq = QLabel("En Sade SOP: —")
+        self.lbl_sop_eq.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_sop_eq.setStyleSheet("font-family: Consolas; font-size: 10pt; font-weight: 700; color: #38bdf8;")
+        ic_lay.addWidget(self.lbl_sop_eq)
+
+        self.lbl_mapped_eq = QLabel("Seçilen Kapılarla: —")
+        self.lbl_mapped_eq.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_mapped_eq.setStyleSheet("font-family: Consolas; font-size: 9pt; color: #cbd5e1;")
+        ic_lay.addWidget(self.lbl_mapped_eq)
+
+        self.lbl_bom = QLabel("Devre Özeti: —")
+        self.lbl_bom.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.lbl_bom.setStyleSheet("font-size: 8.8pt; font-weight: 600; color: #34d399;")
+        ic_lay.addWidget(self.lbl_bom)
+
+        lay.addWidget(info_card)
+
+        # 3) Sekmeli İçerik Yığını (QStackedWidget)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._create_schematic_page())
+        self.stack.addWidget(self._create_kmap_page())
+        self.stack.addWidget(self._create_prelab_page())
+        lay.addWidget(self.stack, 1)
+
+        # 4) Alt Toplu Dışa Aktarma Aksiyon Barı
+        exp_row = QHBoxLayout()
+        exp_row.setSpacing(8)
+
+        self.btn_export_zip = QPushButton("📸 Tüm Paketi Kaydet (SS + K-Map + Pre-Lab + ZIP)")
+        self.btn_export_zip.setObjectName("BtnEmerald")
+        self.btn_export_zip.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_export_zip.clicked.connect(self.export_selected_screenshots)
+        exp_row.addWidget(self.btn_export_zip, 1)
+
+        btn_pdf = QPushButton("📄 300-DPI Net PDF Raporu")
+        btn_pdf.setObjectName("BtnBlue")
+        btn_pdf.setMinimumHeight(40)
+        btn_pdf.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_pdf.clicked.connect(self.export_pdf_report)
+        exp_row.addWidget(btn_pdf)
+
+        btn_sim1 = QPushButton("🔌 SimulIDE (.sim1)")
+        btn_sim1.setObjectName("BtnGhost")
+        btn_sim1.setMinimumHeight(40)
+        btn_sim1.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_sim1.clicked.connect(self.export_sim1_file)
+        exp_row.addWidget(btn_sim1)
+
+        lay.addLayout(exp_row)
+        return right
+
+    def _create_schematic_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        self.schematic_canvas = InteractiveCanvasWidget("SimulIDE Devre Şeması Hazırlanıyor...")
+        self.schematic_canvas.leftClickedLogical.connect(self._on_schematic_clicked)
+        self.schematic_canvas.rightClickedLogical.connect(self._on_schematic_right_clicked)
+        lay.addWidget(self.schematic_canvas, 1)
+
+        nav = QHBoxLayout()
+        nav.setSpacing(6)
+        for txt, fn in [
+            ("⏮ İlk (0)", lambda: self._step_state(0, absolute=True)),
+            ("◀ Önceki", lambda: self._step_state(-1)),
+            ("Sonraki ▶", lambda: self._step_state(1)),
+        ]:
+            b = QPushButton(txt)
+            b.setObjectName("BtnGhost")
+            b.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            b.clicked.connect(fn)
+            nav.addWidget(b)
+
+        self.btn_autoplay = QPushButton("▶ Otomatik Gez")
+        self.btn_autoplay.setObjectName("BtnGhost")
+        self.btn_autoplay.setStyleSheet("color: #fbbf24;")
+        self.btn_autoplay.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_autoplay.clicked.connect(self._toggle_autoplay)
+        nav.addWidget(self.btn_autoplay)
+
+        tip = QLabel("💡 Sol Tık: 0/1  •  Sağ Tık: SPDT ↔ Push  •  Tekerlek: Zoom")
+        tip.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
+        nav.addWidget(tip, 1)
+
+        for z_lbl, z_fn in [("🔍−", lambda: self.schematic_canvas.zoom_by(1 / 1.2)), ("Sığdır", self.schematic_canvas.reset_zoom), ("🔍+", lambda: self.schematic_canvas.zoom_by(1.2))]:
+            zb = QPushButton(z_lbl)
+            zb.setObjectName("BtnGhost")
+            zb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            zb.clicked.connect(z_fn)
+            nav.addWidget(zb)
+
+        btn_copy_ss = QPushButton("📋 Şema SS Kopyala")
+        btn_copy_ss.setObjectName("BtnViolet")
+        btn_copy_ss.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_copy_ss.clicked.connect(self.copy_current_ss_to_clipboard)
+        nav.addWidget(btn_copy_ss)
+
+        lay.addLayout(nav)
+        return page
+
+    def _create_kmap_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        # Üst Çıkış Seçici Kapsüller + Hızlı Doldurma
+        top_bar = QFrame()
+        top_bar.setObjectName("SubGlassCard")
+        tb_lay = QHBoxLayout(top_bar)
+        tb_lay.setContentsMargins(10, 6, 10, 6)
+        tb_lay.setSpacing(6)
+
+        lbl_k = QLabel("Aktif Çıkış Haritası:")
+        lbl_k.setStyleSheet("color: #94a3b8; font-weight: 600; font-size: 8.5pt;")
+        tb_lay.addWidget(lbl_k)
+
+        self.kmap_pills_host = QWidget()
+        self.kmap_pills_lay = QHBoxLayout(self.kmap_pills_host)
+        self.kmap_pills_lay.setContentsMargins(0, 0, 0, 0)
+        self.kmap_pills_lay.setSpacing(5)
+        tb_lay.addWidget(self.kmap_pills_host, 1)
+
+        for lbl, val in [("Sıfırla (0)", "0"), ("Tümü 1", "1"), ("Tümü X", "X")]:
+            fb = QPushButton(lbl)
+            fb.setObjectName("BtnGhost")
+            fb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            fb.clicked.connect(lambda _=False, v=val: self._fill_active_kmap(v))
+            tb_lay.addWidget(fb)
+
+        lay.addWidget(top_bar)
+
+        self.kmap_canvas = InteractiveCanvasWidget("Karnaugh Haritası Hazırlanıyor...")
+        self.kmap_canvas.leftClickedLogical.connect(self._on_kmap_left_clicked)
+        self.kmap_canvas.rightClickedLogical.connect(self._on_kmap_right_clicked)
+        lay.addWidget(self.kmap_canvas, 1)
+
+        bot = QHBoxLayout()
+        bot.setSpacing(6)
+        ktip = QLabel("🖱️ Sol Tık: 0→1→X  •  Sağ Tık: X  •  Tekerlek: Zoom")
+        ktip.setStyleSheet("color: #94a3b8; font-size: 8.2pt;")
+        bot.addWidget(ktip, 1)
+
+        for z_lbl, z_fn in [("🔍−", lambda: self.kmap_canvas.zoom_by(1 / 1.2)), ("Sığdır", self.kmap_canvas.reset_zoom), ("🔍+", lambda: self.kmap_canvas.zoom_by(1.2))]:
+            zb = QPushButton(z_lbl)
+            zb.setObjectName("BtnGhost")
+            zb.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            zb.clicked.connect(z_fn)
+            bot.addWidget(zb)
+
+        btn_copy_km = QPushButton("📋 K-Map Kopyala")
+        btn_copy_km.setObjectName("BtnGhost")
+        btn_copy_km.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_copy_km.clicked.connect(self.copy_current_kmap_to_clipboard)
+        bot.addWidget(btn_copy_km)
+
+        btn_save_km = QPushButton("💾 PNG Kaydet")
+        btn_save_km.setObjectName("BtnGhost")
+        btn_save_km.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_save_km.clicked.connect(self.save_single_kmap_png)
+        bot.addWidget(btn_save_km)
+
+        btn_all_km = QPushButton("📚 K-Map Paketi İndir")
+        btn_all_km.setObjectName("BtnViolet")
+        btn_all_km.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_all_km.clicked.connect(self.export_all_kmaps_bundle)
+        bot.addWidget(btn_all_km)
+
+        lay.addLayout(bot)
+        return page
+
+    def _create_prelab_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(7)
+
+        hdr = QHBoxLayout()
+        lbl_info = QLabel(
+            "📐 Sol: Pre-Lab K-Map & Boolean Çözüm Motoru (Tüm Çıkışlar)     |     🔧 Sağ: Öğrenci 1→2→3 Breadboard & 74xx Kurulum Rehberi"
+        )
+        lbl_info.setStyleSheet("color: #93c5fd; font-weight: 600; font-size: 8.8pt;")
+        hdr.addWidget(lbl_info, 1)
+
+        btn_cp_pre = QPushButton("📋 Pre-Lab Çözümünü Kopyala")
+        btn_cp_pre.setObjectName("BtnViolet")
+        btn_cp_pre.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cp_pre.clicked.connect(self._copy_prelab_derivation)
+        hdr.addWidget(btn_cp_pre)
+
+        btn_cp_ltx = QPushButton("📋 LaTeX Tabular Kopyala")
+        btn_cp_ltx.setObjectName("BtnBlue")
+        btn_cp_ltx.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cp_ltx.clicked.connect(lambda: self._copy_latex_table(wrap_env=False))
+        hdr.addWidget(btn_cp_ltx)
+
+        btn_cp_guide = QPushButton("📋 Kurulum Rehberini Kopyala")
+        btn_cp_guide.setObjectName("BtnGhost")
+        btn_cp_guide.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        btn_cp_guide.clicked.connect(self._copy_wiring_guide)
+        hdr.addWidget(btn_cp_guide)
+        lay.addLayout(hdr)
+
+        dual_split = QSplitter(Qt.Orientation.Horizontal)
+        self.prelab_browser = QTextBrowser()
+        self.guide_browser = QTextBrowser()
+        dual_split.addWidget(self.prelab_browser)
+        dual_split.addWidget(self.guide_browser)
+        dual_split.setSizes([500, 500])
+        lay.addWidget(dual_split, 1)
+        return page
+
+    def _switch_tab(self, key: str) -> None:
+        self.active_tab = key
+        idx_map = {"schematic": 0, "kmap": 1, "prelab": 2}
+        self.stack.setCurrentIndex(idx_map.get(key, 0))
+        for k, b in self.tab_btns.items():
+            b.setProperty("segActive", "true" if k == key else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+        if key == "kmap":
+            self._render_active_kmap()
+
+    # ==========================================================================
+    # GİRİŞ / ÇOKLU ÇIKIŞ, ŞABLONLAR VE TABLO MANTIĞI
+    # ==========================================================================
+
+    def _avoid_io_name_clash(self) -> None:
+        in_set = set(self.input_names)
+        updated = []
+        for idx, oname in enumerate(self.output_names):
+            if oname in in_set:
+                cand = "Y" if len(self.output_names) == 1 else f"Y{idx + 1}"
+                while cand in in_set or cand in updated:
+                    cand += "_"
+                self.table_outputs[cand] = self.table_outputs.pop(oname, ["0"] * (1 << len(self.input_names)))
+                if self.active_kmap_output == oname:
+                    self.active_kmap_output = cand
+                updated.append(cand)
+            else:
+                updated.append(oname)
+        self.output_names = updated
+        self.out_names_edit.setText(", ".join(self.output_names))
+
+    def _on_num_vars_changed(self, _idx: int = 0) -> None:
+        n = self.num_vars_combo.currentIndex() + 1
+        default_vars = ["A", "B", "C", "D", "E", "F"][:n]
+        self.input_names = default_vars
+        self.in_names_edit.setText(", ".join(default_vars))
+        self._avoid_io_name_clash()
+        self._resize_table_rows()
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _on_num_outs_changed(self, _idx: int = 0) -> None:
+        target_cnt = self.num_outs_combo.currentIndex() + 1
+        num_rows = 1 << len(self.input_names)
+        prefix = "Y" if "F" in self.input_names else "F"
+        if target_cnt == 1:
+            new_outs = [prefix]
+        else:
+            new_outs = []
+            for i in range(target_cnt):
+                if i < len(self.output_names) and self.output_names[i] not in self.input_names:
+                    new_outs.append(self.output_names[i])
+                else:
+                    cand = f"{prefix}{i + 1}"
+                    while cand in new_outs or cand in self.input_names:
+                        cand += "_"
+                    new_outs.append(cand)
+
+        new_tbl: Dict[str, List[str]] = {}
+        old_vals = list(self.table_outputs.values())
+        for idx, oname in enumerate(new_outs):
+            if oname in self.table_outputs:
+                col = list(self.table_outputs[oname])
+            elif idx < len(old_vals):
+                col = list(old_vals[idx])
+            else:
+                col = ["0"] * num_rows
+            if len(col) < num_rows:
+                col.extend(["0"] * (num_rows - len(col)))
+            new_tbl[oname] = col[:num_rows]
+
+        self.output_names = new_outs
+        self.out_names_edit.setText(", ".join(new_outs))
+        self.table_outputs = new_tbl
+        if self.active_kmap_output not in self.output_names:
+            self.active_kmap_output = self.output_names[0]
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _apply_io_names(self) -> None:
+        raw_in = [x.strip() for x in self.in_names_edit.text().replace(";", ",").split(",") if x.strip()]
+        if not (1 <= len(raw_in) <= 6):
+            QMessageBox.warning(self, "Giriş Sayısı", "En az 1, en fazla 6 giriş değişkeni (maks. 64 durum) girebilirsiniz.")
+            return
+        raw_out = [x.strip() for x in self.out_names_edit.text().replace(";", ",").split(",") if x.strip()]
+        if not (1 <= len(raw_out) <= MAX_OUTPUTS):
+            QMessageBox.warning(self, "Çıkış Sayısı", f"En az 1, en fazla {MAX_OUTPUTS} çıkış ismi girebilirsiniz.")
+            return
+
+        dedup_out: List[str] = []
+        for idx, o in enumerate(raw_out):
+            dedup_out.append(o if o not in dedup_out else f"{o}_{idx + 1}")
+
+        self.input_names = raw_in
+        self.num_vars_combo.blockSignals(True)
+        self.num_vars_combo.setCurrentIndex(len(raw_in) - 1)
+        self.num_vars_combo.blockSignals(False)
+
+        old_table = self.table_outputs
+        self.output_names = dedup_out
+        self.num_outs_combo.blockSignals(True)
+        self.num_outs_combo.setCurrentIndex(len(dedup_out) - 1)
+        self.num_outs_combo.blockSignals(False)
+        self.out_names_edit.setText(", ".join(dedup_out))
+
+        num_rows = 1 << len(self.input_names)
+        new_table: Dict[str, List[str]] = {}
+        old_cols = list(old_table.values())
+        for idx, oname in enumerate(self.output_names):
+            if oname in old_table:
+                col = list(old_table[oname])
+            elif idx < len(old_cols):
+                col = list(old_cols[idx])
+            else:
+                col = ["0"] * num_rows
+            if len(col) < num_rows:
+                col.extend(["0"] * (num_rows - len(col)))
+            new_table[oname] = col[:num_rows]
+
+        self.table_outputs = new_table
+        if self.active_kmap_output not in self.output_names:
+            self.active_kmap_output = self.output_names[0]
+        self._resize_table_rows()
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _apply_quick_template(self, mode: str) -> None:
+        if mode == "single":
+            self.input_names = ["A", "B", "C", "D"]
+            self.output_names = ["F"]
+            self.table_outputs = {
+                "F": ["1", "1", "1", "0", "0", "1", "0", "1", "1", "0", "1", "0", "0", "1", "0", "X"]
+            }
+        elif mode == "adder":
+            self.input_names = ["A", "B", "Cin"]
+            self.output_names = ["S", "Cout"]
+            self.table_outputs = {
+                "S": ["0", "1", "1", "0", "1", "0", "0", "1"],
+                "Cout": ["0", "0", "0", "1", "0", "1", "1", "1"],
+            }
+        elif mode == "quad":
+            self.input_names = ["A", "B", "C", "D"]
+            self.output_names = ["Y3", "Y2", "Y1", "Y0"]
+            self.table_outputs = {
+                "Y3": [str((r >> 3) & 1) for r in range(16)],
+                "Y2": [str(((r >> 3) ^ (r >> 2)) & 1) for r in range(16)],
+                "Y1": [str(((r >> 2) ^ (r >> 1)) & 1) for r in range(16)],
+                "Y0": [str(((r >> 1) ^ r) & 1) for r in range(16)],
+            }
+        elif mode == "7seg":
+            self.input_names = ["A", "B", "C", "D"]
+            self.output_names = ["a", "b", "c", "d", "e", "f", "g"]
+            self.table_outputs = {k: list(v) for k, v in BCD_7SEG_PATTERNS.items()}
+
+        self.in_names_edit.setText(", ".join(self.input_names))
+        self.out_names_edit.setText(", ".join(self.output_names))
+        self.num_vars_combo.blockSignals(True)
+        self.num_vars_combo.setCurrentIndex(len(self.input_names) - 1)
+        self.num_vars_combo.blockSignals(False)
+        self.num_outs_combo.blockSignals(True)
+        self.num_outs_combo.setCurrentIndex(len(self.output_names) - 1)
+        self.num_outs_combo.blockSignals(False)
+
+        self.active_kmap_output = self.output_names[0]
+        self.selected_rows = set(range(1 << len(self.input_names)))
+        self.current_row = 0
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _resize_table_rows(self) -> None:
+        num_rows = 1 << len(self.input_names)
+        for oname in list(self.output_names):
+            col = self.table_outputs.get(oname, [])
+            if len(col) < num_rows:
+                col = col + ["0"] * (num_rows - len(col))
+            self.table_outputs[oname] = col[:num_rows]
+        self.selected_rows = {r for r in self.selected_rows if r < num_rows}
+        if not self.selected_rows:
+            self.selected_rows = set(range(num_rows))
+        self.current_row = min(self.current_row, num_rows - 1)
+
+    def _rebuild_table_widget(self) -> None:
+        self._updating_table = True
+        headers = ["SS", "#"] + list(self.input_names) + [f"● {o}" for o in self.output_names]
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(0, 34)
+        self.table.setColumnWidth(1, 36)
+
+        many_cols = len(headers) > 9
+        for c in range(2, len(headers)):
+            if many_cols:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+                self.table.setColumnWidth(c, 44 if c >= 2 + len(self.input_names) else 34)
+            else:
+                hdr.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+
+        self._updating_table = False
+        self._refresh_table_rows()
+
+    def _refresh_table_rows(self) -> None:
+        self._updating_table = True
+        num_vars = len(self.input_names)
+        num_rows = 1 << num_vars
+        self.table.setRowCount(num_rows)
+
+        f_bold = QFont("Consolas", 10, QFont.Weight.Bold)
+        f_reg = QFont("Consolas", 10)
+
+        for r in range(num_rows):
+            is_sel = r in self.selected_rows
+            chk_item = QTableWidgetItem("☑" if is_sel else "☐")
+            chk_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            chk_item.setForeground(QColor("#60a5fa" if is_sel else "#64748b"))
+            chk_item.setFont(f_bold)
+            self.table.setItem(r, 0, chk_item)
+
+            idx_item = QTableWidgetItem(f"{r:02d}")
+            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            idx_item.setForeground(QColor("#64748b"))
+            idx_item.setFont(f_reg)
+            self.table.setItem(r, 1, idx_item)
+
+            for i in range(num_vars):
+                b_val = (r >> (num_vars - 1 - i)) & 1
+                b_item = QTableWidgetItem(str(b_val))
+                b_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                b_item.setForeground(QColor("#e2e8f0" if b_val == 1 else "#64748b"))
+                b_item.setFont(f_reg)
+                self.table.setItem(r, 2 + i, b_item)
+
+            for o_i, oname in enumerate(self.output_names):
+                oval = self.table_outputs[oname][r].upper()
+                o_item = QTableWidgetItem(oval)
+                o_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                o_item.setFont(f_bold)
+                if oval == "1":
+                    o_item.setForeground(QColor("#34d399"))
+                    o_item.setBackground(QColor(16, 185, 129, 36))
+                elif oval == "X":
+                    o_item.setForeground(QColor("#fbbf24"))
+                    o_item.setBackground(QColor(245, 158, 11, 36))
+                else:
+                    o_item.setForeground(QColor("#94a3b8"))
+                self.table.setItem(r, 2 + num_vars + o_i, o_item)
+
+        if 0 <= self.current_row < num_rows:
+            self.table.selectRow(self.current_row)
+        self.sel_count_lbl.setText(f"Seçili: {len(self.selected_rows)}/{num_rows}")
+        self._updating_table = False
+
+    def _on_table_cell_clicked(self, row: int, col: int) -> None:
+        if self._updating_table:
+            return
+        num_in = len(self.input_names)
+        if col == 0:
+            if row in self.selected_rows:
+                self.selected_rows.remove(row)
+            else:
+                self.selected_rows.add(row)
+            self._refresh_table_rows()
+        elif col >= 2 + num_in:
+            out_idx = col - (2 + num_in)
+            if 0 <= out_idx < len(self.output_names):
+                oname = self.output_names[out_idx]
+                cur = self.table_outputs[oname][row].upper()
+                self.table_outputs[oname][row] = "1" if cur == "0" else ("X" if cur == "1" else "0")
+                self.current_row = row
+                self.active_kmap_output = oname
+                self._refresh_table_rows()
+                self.resynthesize_and_render(sync_eq_box=True)
+
+    def _on_table_row_changed(self, current_row: int, _cc: int, _pr: int, _pc: int) -> None:
+        if self._updating_table or current_row < 0:
+            return
+        if current_row != self.current_row:
+            self.current_row = current_row
+            self.render_current_state()
+
+    def _select_rows_preset(self, mode: str) -> None:
+        num_rows = 1 << len(self.input_names)
+        if mode == "all":
+            self.selected_rows = set(range(num_rows))
+        elif mode == "none":
+            self.selected_rows = set()
+        elif mode == "ones":
+            self.selected_rows = {
+                r for r in range(num_rows)
+                if any(self.table_outputs[o][r] == "1" for o in self.output_names)
+            }
+        self._refresh_table_rows()
+
+    def _set_gate_preset(self, gate_set: Set[str]) -> None:
+        for gname, btn in self.gate_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(gname in gate_set)
+            btn._refresh_label()
+            btn.blockSignals(False)
+        self.resynthesize_and_render()
+
+    def apply_equation_input(self) -> None:
+        raw = self.eq_edit.toPlainText().strip()
+        in_names = [x.strip() for x in self.in_names_edit.text().replace(";", ",").split(",") if x.strip()]
+        if not (1 <= len(in_names) <= 6):
+            QMessageBox.warning(self, "Giriş Değişkenleri", "Lütfen 1 ile 6 arasında giriş değişkeni belirtin.")
+            return
+        try:
+            out_names, table = evaluate_equations_to_table(raw, in_names)
+        except Exception as exc:
+            QMessageBox.critical(self, "Denklem Hatası", str(exc))
+            return
+
+        self.input_names = in_names
+        self.num_vars_combo.blockSignals(True)
+        self.num_vars_combo.setCurrentIndex(len(in_names) - 1)
+        self.num_vars_combo.blockSignals(False)
+
+        self.output_names = out_names
+        self.num_outs_combo.blockSignals(True)
+        self.num_outs_combo.setCurrentIndex(len(out_names) - 1)
+        self.num_outs_combo.blockSignals(False)
+        self.out_names_edit.setText(", ".join(out_names))
+
+        self.table_outputs = table
+        if self.active_kmap_output not in out_names:
+            self.active_kmap_output = out_names[0]
+        self.selected_rows = set(range(1 << len(in_names)))
+        self.current_row = 0
+        self._rebuild_table_widget()
+        self.resynthesize_and_render(sync_eq_box=False)
+
+    # ==========================================================================
+    # SENTEZ, KARNAUGH HARİTASI VE PRE-LAB RAPOR MOTORU
+    # ==========================================================================
+
+    def _sync_input_modes_and_pills(self) -> None:
+        prev_vals = list(self.input_modes.values())
+        fallback_mode = "push_button" if (prev_vals and all(m == "push_button" for m in prev_vals)) else "switch"
+        self.input_modes = {
+            v: (self.input_modes[v] if self.input_modes.get(v) in ("switch", "push_button") else fallback_mode)
+            for v in self.input_names
+        }
+        self._rebuild_input_mode_pills()
+
+    def _rebuild_input_mode_pills(self) -> None:
+        while self.input_modes_grid.count():
+            item = self.input_modes_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        for idx, vname in enumerate(self.input_names):
+            m = self.input_modes.get(vname, "switch")
+            is_pb = (m == "push_button")
+            txt = f"{vname}: 🔘 Push + 1kΩ" if is_pb else f"{vname}: 🔀 SPDT"
+            btn = QPushButton(txt)
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            btn.setFixedHeight(30)
+            btn.setToolTip(
+                f"'{vname}' girişini SPDT Anahtar (+5V / GND) veya Push Button (+5V + 1 kΩ + GND) olarak değiştirir."
+            )
+            if is_pb:
+                btn.setStyleSheet(
+                    "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #059669,stop:1 #0d9488); "
+                    "color: #ffffff; border: 1px solid #34d399; border-radius: 8px; font-weight: 700; font-size: 8.4pt; padding: 3px 8px; } "
+                    "QPushButton:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #10b981,stop:1 #14b8a6); }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #4f46e5,stop:1 #0284c7); "
+                    "color: #ffffff; border: 1px solid #60a5fa; border-radius: 8px; font-weight: 700; font-size: 8.4pt; padding: 3px 8px; } "
+                    "QPushButton:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #6366f1,stop:1 #0ea5e9); }"
+                )
+            btn.clicked.connect(lambda _=False, vn=vname: self._toggle_single_input_mode(vn))
+            self.input_modes_grid.addWidget(btn, idx // 2, idx % 2)
+
+    def _toggle_single_input_mode(self, var_name: str) -> None:
+        cur = self.input_modes.get(var_name, "switch")
+        new_mode = "push_button" if cur == "switch" else "switch"
+        self.input_modes[var_name] = new_mode
+        self._rebuild_input_mode_pills()
+        self._update_bom_label()
+        self.render_current_state()
+        lbl = "Push Button (+ 1 kΩ + GND)" if new_mode == "push_button" else "SPDT Anahtar (+5V / GND)"
+        self._set_status(f"✓ '{var_name}' girişi {lbl} olarak ayarlandı!")
+
+    def _set_all_input_modes(self, mode: str) -> None:
+        self.input_modes = {v: mode for v in self.input_names}
+        self._rebuild_input_mode_pills()
+        self._update_bom_label()
+        self.render_current_state()
+        lbl = "Push Button (+ 1 kΩ + GND)" if mode == "push_button" else "SPDT Anahtar (+5V / GND)"
+        self._set_status(f"✓ Tüm girişler {lbl} olarak ayarlandı!")
+
+    def _update_bom_label(self) -> None:
+        if self.circuit is None:
+            return
+        gate_parts = [f"{cnt}× {gt}" for gt, cnt in sorted(self.circuit.gate_counts.items())]
+        spdt_cnt = sum(1 for v in self.input_names if self.input_modes.get(v, "switch") == "switch")
+        pb_cnt = len(self.input_names) - spdt_cnt
+        if spdt_cnt and pb_cnt:
+            sw_lbl = f"{spdt_cnt} SPDT + {pb_cnt} Push Button"
+        elif pb_cnt:
+            sw_lbl = "Push Button + 1kΩ"
+        else:
+            sw_lbl = "SPDT Anahtar"
+        self.lbl_bom.setText(
+            f"Devre Özeti: {', '.join(gate_parts) if gate_parts else 'Doğrudan Hat'} "
+            f"(Toplam {len(self.circuit.gates)} Kapı)   •   "
+            f"{len(self.input_names)} Giriş ({sw_lbl})   •   "
+            f"{len(self.output_names)} Çıkış (330Ω + LED + GND)"
+        )
+
+    def _get_render_options(self) -> RenderOptions:
+        modes_copy = {v: self.input_modes.get(v, "switch") for v in self.input_names}
+        default_comp = "push_button" if (modes_copy and all(m == "push_button" for m in modes_copy.values())) else "switch"
+        led_col = self.led_color_combo.currentText().split()[0].strip() or "Sarı"
+        return RenderOptions(
+            input_component=default_comp,
+            input_modes=modes_copy,
+            led_color=led_col,
+            animate_wires=self.sw_anim.isChecked(),
+            show_simulide_chrome=self.sw_chrome.isChecked(),
+            show_state_banner=self.sw_banner.isChecked(),
+        )
+
+    def resynthesize_and_render(self, sync_eq_box: bool = False) -> None:
+        allowed = [g for g, btn in self.gate_buttons.items() if btn.isChecked()]
+        max_fi = 2 if self.sw_two_input.isChecked() else None
+        try:
+            self.circuit = synthesize_from_truth_table(
+                input_names=self.input_names,
+                output_names=self.output_names,
+                table_outputs=self.table_outputs,
+                allowed_gates=allowed,
+                max_fanin=max_fi,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Kapı Kısıtlaması Uyarısı", str(exc))
+            return
+
+        self._sync_input_modes_and_pills()
+
+        # Ekran önizlemesi için hızlı 1.5x Retina keskinliğinde K-Map üret
+        self.kmap_results = {}
+        for oname in self.output_names:
+            self.kmap_results[oname] = solve_and_render_kmap(
+                self.input_names, oname, self.table_outputs[oname], output_scale=1.5
+            )
+        if self.active_kmap_output not in self.output_names:
+            self.active_kmap_output = self.output_names[0]
+
+        sop_str = "  ;  ".join(f"{k} = {v}" for k, v in self.circuit.minimized_equations.items())
+        map_str = "  ;  ".join(f"{k} = {v}" for k, v in self.circuit.mapped_equations.items())
+        self.lbl_sop_eq.setText(f"En Sade SOP:  {sop_str[:145]}{'...' if len(sop_str) > 145 else ''}")
+        self.lbl_mapped_eq.setText(f"Seçilen Kapılarla:  {map_str[:145]}{'...' if len(map_str) > 145 else ''}")
+
+        self._update_bom_label()
+
+        if sync_eq_box:
+            self.eq_edit.setPlainText("\n".join(f"{k} = {v}" for k, v in self.circuit.minimized_equations.items()))
+
+        self._rebuild_kmap_output_pills()
+        self._update_prelab_and_guide_browsers()
+        self.render_current_state()
+        self._render_active_kmap()
+
+    def _rebuild_kmap_output_pills(self) -> None:
+        while self.kmap_pills_lay.count():
+            item = self.kmap_pills_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        for oname in self.output_names:
+            is_sel = (oname == self.active_kmap_output)
+            km = self.kmap_results.get(oname)
+            grp_cnt = len(km.groups) if km else 0
+            lbl = f"{oname} ({grp_cnt} Grup)" if len(self.output_names) <= 5 else oname
+            btn = QPushButton(lbl)
+            btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            if is_sel:
+                btn.setStyleSheet(
+                    "background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #6366f1,stop:1 #3b82f6); "
+                    "color: #ffffff; border: none; border-radius: 8px; padding: 4px 11px; font-weight: 700; font-size: 8.5pt;"
+                )
+            else:
+                btn.setStyleSheet(
+                    "background-color: rgba(30,41,59,190); color: #cbd5e1; border: 1px solid rgba(148,163,184,35); "
+                    "border-radius: 8px; padding: 4px 11px; font-weight: 600; font-size: 8.5pt;"
+                )
+            btn.clicked.connect(lambda _=False, o=oname: self._select_kmap_output(o))
+            self.kmap_pills_lay.addWidget(btn)
+        self.kmap_pills_lay.addStretch(1)
+
+    def _select_kmap_output(self, out_name: str) -> None:
+        self.active_kmap_output = out_name
+        self._rebuild_kmap_output_pills()
+        self._render_active_kmap()
+
+    def _render_active_kmap(self) -> None:
+        km = self.kmap_results.get(self.active_kmap_output)
+        if km is None and self.output_names:
+            km = self.kmap_results.get(self.output_names[0])
+        if km is None:
+            return
+        self.kmap_pil_image = km.image
+        self.kmap_cell_hitboxes = km.cell_hitboxes
+        self.kmap_canvas.set_pil_image(km.image)
+
+    def _hit_test_kmap(self, lx: float, ly: float) -> Optional[int]:
+        for m_idx, (x0, y0, x1, y1) in self.kmap_cell_hitboxes.items():
+            if x0 <= lx <= x1 and y0 <= ly <= y1:
+                return m_idx
+        return None
+
+    def _on_kmap_left_clicked(self, lx: float, ly: float) -> None:
+        m_idx = self._hit_test_kmap(lx, ly)
+        if m_idx is None:
+            return
+        oname = self.active_kmap_output
+        cur = self.table_outputs[oname][m_idx].upper()
+        self.table_outputs[oname][m_idx] = "1" if cur == "0" else ("X" if cur == "1" else "0")
+        self.current_row = m_idx
+        self._refresh_table_rows()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _on_kmap_right_clicked(self, lx: float, ly: float) -> None:
+        m_idx = self._hit_test_kmap(lx, ly)
+        if m_idx is None:
+            return
+        oname = self.active_kmap_output
+        cur = self.table_outputs[oname][m_idx].upper()
+        self.table_outputs[oname][m_idx] = "0" if cur == "X" else "X"
+        self.current_row = m_idx
+        self._refresh_table_rows()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _fill_active_kmap(self, val: str) -> None:
+        num_rows = 1 << len(self.input_names)
+        self.table_outputs[self.active_kmap_output] = [val] * num_rows
+        self._refresh_table_rows()
+        self.resynthesize_and_render(sync_eq_box=True)
+
+    def _build_full_prelab_report(self) -> str:
+        sections = [km.prelab_text for oname in self.output_names if (km := self.kmap_results.get(oname))]
+        return "\n\n\n".join(sections)
+
+    def _update_prelab_and_guide_browsers(self) -> None:
+        if self.circuit is None:
+            return
+        opts = self._get_render_options()
+        self._raw_guide_text = build_student_wiring_guide(
+            self.circuit,
+            input_mode=opts.input_component,
+            resistor_ohms=opts.resistor_ohms,
+            led_color=opts.led_color,
+            input_modes=opts.input_modes,
+        )
+        self._raw_prelab_text = self._build_full_prelab_report()
+        self._raw_latex_text = build_truth_table_latex(
+            self.input_names,
+            self.output_names,
+            self.table_outputs,
+            minimized_equations=self.circuit.minimized_equations,
+            wrap_table_env=True,
+        )
+
+        combined_prelab_and_latex = (
+            self._raw_prelab_text
+            + "\n\n========================================================================\n"
+            + "   PRE-LAB & RAPOR İÇİN HAZIR LaTeX DOĞRULUK TABLOSU (tabular)\n"
+            + "========================================================================\n"
+            + self._raw_latex_text
+        )
+        self.prelab_browser.setHtml(_format_rich_report_html(combined_prelab_and_latex, "#6366f1"))
+        self.guide_browser.setHtml(_format_rich_report_html(self._raw_guide_text, "#10b981"))
+
+    def _copy_latex_table(self, wrap_env: bool = False) -> None:
+        eqs = self.circuit.minimized_equations if self.circuit else None
+        ltx = build_truth_table_latex(
+            self.input_names,
+            self.output_names,
+            self.table_outputs,
+            minimized_equations=eqs,
+            wrap_table_env=wrap_env,
+        )
+        QApplication.clipboard().setText(ltx)
+        kind_str = "Tam LaTeX table + denklem" if wrap_env else "LaTeX tabular"
+        self._set_status(f"✓ {kind_str} kodu panoya kopyalandı!")
+
+    def _copy_prelab_derivation(self) -> None:
+        if self._raw_prelab_text:
+            QApplication.clipboard().setText(self._raw_prelab_text)
+            self._set_status("✓ Pre-Lab K-Map çözümü panoya kopyalandı!")
+
+    def _copy_wiring_guide(self) -> None:
+        if self._raw_guide_text:
+            QApplication.clipboard().setText(self._raw_guide_text)
+            self._set_status("✓ 1→2→3 Kurulum rehberi panoya kopyalandı!")
+
+    # ==========================================================================
+    # SIMULIDE CANLI ŞEMA ÇİZİMİ VE ANAHTAR ETKİLEŞİMİ
+    # ==========================================================================
+
+    def render_current_state(self) -> None:
+        if self.circuit is None:
+            return
+        self._update_prelab_and_guide_browsers()
+        res = render_circuit_state(self.circuit, self.current_row, self._get_render_options(), output_scale=1.5)
+        self.current_pil_image = res.image
+        self.current_hitboxes = res.switch_hitboxes
+        self.schematic_canvas.set_pil_image(res.image)
+
+    def _on_schematic_clicked(self, lx: float, ly: float) -> None:
+        if self.circuit is None:
+            return
+        num_in = len(self.input_names)
+        for idx, vname in enumerate(self.input_names):
+            box = self.current_hitboxes.get(vname)
+            if box and box[0] <= lx <= box[2] and box[1] <= ly <= box[3]:
+                bit_pos = num_in - 1 - idx
+                self.current_row ^= (1 << bit_pos)
+                self._updating_table = True
+                self.table.selectRow(self.current_row)
+                self._updating_table = False
+                self.render_current_state()
+                break
+
+    def _on_schematic_right_clicked(self, lx: float, ly: float) -> None:
+        if self.circuit is None:
+            return
+        for vname in self.input_names:
+            box = self.current_hitboxes.get(vname)
+            if box and box[0] <= lx <= box[2] and box[1] <= ly <= box[3]:
+                self._toggle_single_input_mode(vname)
+                break
+
+    def _step_state(self, delta: int, absolute: bool = False) -> None:
+        num_rows = 1 << len(self.input_names)
+        self.current_row = delta if absolute else ((self.current_row + delta) % num_rows)
+        self._updating_table = True
+        self.table.selectRow(self.current_row)
+        self._updating_table = False
+        self.render_current_state()
+
+    def _toggle_autoplay(self) -> None:
+        if self._autoplay_timer.isActive():
+            self._autoplay_timer.stop()
+            self.btn_autoplay.setText("▶ Otomatik Gez")
+        else:
+            self._autoplay_timer.start()
+            self.btn_autoplay.setText("⏸ Durdur")
+
+    # ==========================================================================
+    # EKRAN GÖRÜNTÜSÜ (SS) OKUMA — CTRL+V VEYA DOSYADAN GEMINI VISION OCR
+    # ==========================================================================
+
+    def _smart_ctrl_v(self) -> None:
+        cb = QGuiApplication.clipboard()
+        qimg = cb.image()
+        if not qimg.isNull():
+            self.paste_screenshot_from_clipboard()
+            return
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            fw.paste()
+        elif isinstance(fw, QPlainTextEdit):
+            fw.paste()
+        else:
+            self.paste_screenshot_from_clipboard()
+
+    def paste_screenshot_from_clipboard(self) -> None:
+        try:
+            clip = ImageGrab.grabclipboard()
+        except Exception as exc:
+            QMessageBox.warning(self, "Pano Hatası", f"Pano okunamadı: {exc}")
+            return
+
+        if isinstance(clip, Image.Image):
+            self._process_ocr_image(clip)
+        elif isinstance(clip, list) and clip:
+            first = Path(clip[0])
+            if first.is_file() and first.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
+                self._process_ocr_image(Image.open(first))
+            else:
+                QMessageBox.information(self, "Görsel Bulunamadı", "Panoda bir ekran görüntüsü yok. Win+Shift+S ile SS alıp tekrar basın.")
+        else:
+            QMessageBox.information(self, "Görsel Bulunamadı", "Panoda ekran görüntüsü bulunamadı. Önce Win+Shift+S ile föyün SS'ini alın.")
+
+    def upload_screenshot_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Föy / Doğruluk Tablosu / Karnaugh Haritası / Denklem Görseli Seçin",
+            self.cfg.get("last_export_dir", str(Path.home() / "Desktop")),
+            "Görsel Dosyaları (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if not path:
+            return
+        try:
+            self._process_ocr_image(Image.open(path))
+        except Exception as exc:
+            QMessageBox.critical(self, "Görsel Hatası", f"Görsel açılamadı: {exc}")
+
+    def _process_ocr_image(self, img: Image.Image) -> None:
+        self._save_config()
+        api_key = self.api_key_edit.text().strip()
+        if not api_key:
+            QMessageBox.warning(
+                self,
+                "API Anahtarı Gerekli",
+                "Görselden otomatik tablo/K-Map/denklem okumak için sağ üstteki kutuya Gemini API anahtarınızı girin.",
+            )
+            return
+
+        self._set_status("⏳ Föy SS okunuyor (AI)...", "#f59e0b")
+        snap = img.copy()
+
+        def worker():
+            parsed, err = extract_logic_from_image(snap, api_key)
+            self.ocrFinished.emit(parsed, err)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_ocr_result(self, parsed: Optional[dict], err: Optional[str]) -> None:
+        if err or not isinstance(parsed, dict):
+            self._set_status("⚠ Okuma hatası", "#ef4444")
+            QMessageBox.warning(self, "SS Okuma Sonucu", err or "Görsel çözümlenemedi.")
+            return
+
+        in_vars = [str(x).strip() for x in (parsed.get("inputs") or []) if str(x).strip()][:6] or ["A", "B", "C"]
+        out_vars = [str(x).strip() for x in (parsed.get("outputs") or []) if str(x).strip()][:MAX_OUTPUTS] or ["F"]
+
+        allowed_from_ss = [str(g).upper() for g in (parsed.get("allowed_gates") or []) if str(g).upper() in ALL_GATE_TYPES]
+        if allowed_from_ss:
+            for gname, btn in self.gate_buttons.items():
+                btn.blockSignals(True)
+                btn.setChecked(gname in allowed_from_ss)
+                btn._refresh_label()
+                btn.blockSignals(False)
+
+        tt = parsed.get("truth_table") or {}
+        eqs = parsed.get("equations") or []
+        num_rows = 1 << len(in_vars)
+
+        self.input_names = in_vars
+        self.in_names_edit.setText(", ".join(in_vars))
+        self.num_vars_combo.blockSignals(True)
+        self.num_vars_combo.setCurrentIndex(len(in_vars) - 1)
+        self.num_vars_combo.blockSignals(False)
+
+        if isinstance(tt, dict) and any(isinstance(v, list) and len(v) == num_rows for v in tt.values()):
+            new_table: Dict[str, List[str]] = {}
+            valid_outs: List[str] = []
+            for oname in out_vars:
+                if oname in tt and len(tt[oname]) == num_rows:
+                    valid_outs.append(oname)
+                    new_table[oname] = [str(x).upper() if str(x).upper() in ("0", "1", "X") else "0" for x in tt[oname]]
+            if not valid_outs:
+                for k, v in list(tt.items())[:MAX_OUTPUTS]:
+                    if isinstance(v, list) and len(v) == num_rows:
+                        valid_outs.append(str(k))
+                        new_table[str(k)] = [str(x).upper() if str(x).upper() in ("0", "1", "X") else "0" for x in v]
+
+            self.output_names = valid_outs
+            self.num_outs_combo.blockSignals(True)
+            self.num_outs_combo.setCurrentIndex(len(valid_outs) - 1)
+            self.num_outs_combo.blockSignals(False)
+            self.out_names_edit.setText(", ".join(valid_outs))
+            self.table_outputs = new_table
+            self.active_kmap_output = valid_outs[0]
+            self.selected_rows = set(range(num_rows))
+            self.current_row = 0
+            self._rebuild_table_widget()
+            self.resynthesize_and_render(sync_eq_box=True)
+        elif eqs:
+            self.eq_edit.setPlainText("\n".join(str(e) for e in eqs[:MAX_OUTPUTS]))
+            self.apply_equation_input()
+        else:
+            QMessageBox.warning(self, "Eksik Veri", "Görselde geçerli bir doğruluk tablosu, K-Map veya denklem bulunamadı.")
+            self._set_status("")
+            return
+
+        summary = str(parsed.get("summary", "SS başarıyla aktarıldı!"))[:40]
+        self._set_status(f"✓ {summary}")
+
+    # ==========================================================================
+    # 300+ DPI KAYIPSIZ PDF, 4K PNG, ZIP VE .sim1 DIŞA AKTARMA
+    # ==========================================================================
+
+    def copy_current_ss_to_clipboard(self) -> None:
+        if self.circuit is None:
+            return
+        hi_img = render_circuit_state(
+            self.circuit, self.current_row, self._get_render_options(), output_scale=HI_DPI_EXPORT_SCALE
+        ).image
+        QApplication.clipboard().setImage(pil_to_qimage(hi_img))
+        self._set_status(f"✓ Durum #{self.current_row:02d} yüksek çözünürlüklü olarak panoya kopyalandı!")
+
+    def copy_current_kmap_to_clipboard(self) -> None:
+        hi_km = solve_and_render_kmap(
+            self.input_names,
+            self.active_kmap_output,
+            self.table_outputs[self.active_kmap_output],
+            output_scale=HI_DPI_EXPORT_SCALE,
+        ).image
+        QApplication.clipboard().setImage(pil_to_qimage(hi_km))
+        self._set_status(f"✓ '{self.active_kmap_output}' Karnaugh haritası (300-DPI) panoya kopyalandı!")
+
+    def save_single_kmap_png(self) -> None:
+        out_png, _ = QFileDialog.getSaveFileName(
+            self,
+            f"'{self.active_kmap_output}' Karnaugh Haritasını Kaydet (300-DPI PNG)",
+            str(Path(self.cfg.get("last_export_dir", str(Path.home() / "Desktop"))) / f"KMap_{self.active_kmap_output}_{len(self.input_names)}Bit.png"),
+            "PNG Görseli (*.png)",
+        )
+        if not out_png:
+            return
+        self.cfg["last_export_dir"] = str(Path(out_png).parent)
+        self._save_config()
+        hi_km = solve_and_render_kmap(
+            self.input_names,
+            self.active_kmap_output,
+            self.table_outputs[self.active_kmap_output],
+            output_scale=HI_DPI_EXPORT_SCALE,
+        )
+        hi_km.image.save(out_png, format="PNG")
+        self._set_status(f"✓ KMap_{self.active_kmap_output}.png (300-DPI) kaydedildi!")
+
+    def export_all_kmaps_bundle(self) -> None:
+        base_dir = QFileDialog.getExistingDirectory(
+            self,
+            "Tüm Karnaugh Haritaları ve Pre-Lab Paketinin Kaydedileceği Klasörü Seçin",
+            self.cfg.get("last_export_dir", str(Path.home() / "Desktop")),
+        )
+        if not base_dir:
+            return
+        self.cfg["last_export_dir"] = base_dir
+        self._save_config()
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder = Path(base_dir) / f"PreLab_Karnaugh_Paketi_{stamp}"
+        folder.mkdir(parents=True, exist_ok=True)
+
+        pdf_pages: List[Tuple[str, Image.Image]] = []
+        for oname in self.output_names:
+            hi_km = solve_and_render_kmap(
+                self.input_names, oname, self.table_outputs[oname], output_scale=HI_DPI_EXPORT_SCALE
+            )
+            safe_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in oname)
+            hi_km.image.save(folder / f"KMap_{safe_name}.png", format="PNG")
+            pdf_pages.append((f"Karnaugh Map - {oname}", hi_km.image))
+
+        pdf_pages.extend(
+            render_prelab_summary_pages(
+                f"Girişler: {', '.join(self.input_names)}  |  Çıkışlar: {', '.join(self.output_names)}",
+                self._raw_prelab_text,
+                self._raw_guide_text,
+            )
+        )
+
+        if pdf_pages:
+            save_lossless_highres_pdf(folder / "Tum_Karnaugh_ve_PreLab_300DPI.pdf", pdf_pages)
+
+        (folder / "PreLab_Boolean_Cozum_Adimlari.txt").write_text(self._raw_prelab_text, encoding="utf-8")
+        (folder / "Truth_Table_LaTeX.tex").write_text(getattr(self, "_raw_latex_text", ""), encoding="utf-8")
+        self._set_status(f"✓ {len(self.output_names)} K-Map + 300-DPI PDF paketi kaydedildi!")
+        if os.name == "nt" and folder.is_dir():
+            os.startfile(str(folder))
+
+    def _sorted_target_rows(self) -> List[int]:
+        rows = sorted(self.selected_rows)
+        if not rows:
+            QMessageBox.warning(self, "Durum Seçilmedi", "Lütfen ortadaki tablodan en az bir satırı ('SS' sütunu ☑) seçin.")
+        return rows
+
+    def export_selected_screenshots(self) -> None:
+        if self.circuit is None:
+            return
+        rows = self._sorted_target_rows()
+        if not rows:
+            return
+
+        base_dir = QFileDialog.getExistingDirectory(
+            self,
+            "Simülasyon SS + K-Map + 300-DPI PDF Paketinin Kaydedileceği Klasörü Seçin",
+            self.cfg.get("last_export_dir", str(Path.home() / "Desktop")),
+        )
+        if not base_dir:
+            return
+        self.cfg["last_export_dir"] = base_dir
+        self._save_config()
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_folder = Path(base_dir) / f"LogicLab_Paket_{stamp}"
+        out_folder.mkdir(parents=True, exist_ok=True)
+
+        opts = self._get_render_options()
+        circuit_snap = self.circuit
+        table_snap = {k: list(v) for k, v in self.table_outputs.items()}
+        prelab_snap = self._raw_prelab_text
+        guide_snap = self._raw_guide_text
+        latex_snap = getattr(self, "_raw_latex_text", "")
+
+        self.btn_export_zip.setEnabled(False)
+        self.btn_export_zip.setText("⏳ 300-DPI SS'ler, K-Map'ler ve PDF Üretiliyor...")
+
+        def worker():
+            try:
+                rendered_imgs: List[Image.Image] = []
+                saved_files: List[Path] = []
+                pdf_pages: List[Tuple[str, Image.Image]] = []
+                num_in = len(circuit_snap.input_names)
+
+                # 1) Tüm çıkışların 300-DPI Karnaugh Haritaları
+                for oname in circuit_snap.output_names:
+                    hi_km = solve_and_render_kmap(
+                        circuit_snap.input_names, oname, table_snap[oname], output_scale=HI_DPI_EXPORT_SCALE
+                    )
+                    safe_o = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in oname)
+                    kp = out_folder / f"KMap_{safe_o}.png"
+                    hi_km.image.save(kp, format="PNG")
+                    saved_files.append(kp)
+                    pdf_pages.append((f"Karnaugh Map - {oname}", hi_km.image))
+
+                # 2) Pre-Lab ve Kurulum Özeti Görsel Rapor Sayfaları
+                pdf_pages.extend(
+                    render_prelab_summary_pages(
+                        f"Girişler: {', '.join(circuit_snap.input_names)}  |  Çıkışlar: {', '.join(circuit_snap.output_names)}",
+                        prelab_snap,
+                        guide_snap,
+                    )
+                )
+
+                # 3) Seçili her satırın 300-DPI SimulIDE simülasyon SS'i
+                for r in rows:
+                    res = render_circuit_state(circuit_snap, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
+                    bits_str = format(r, f"0{num_in}b")
+                    _, ovals = circuit_snap.evaluate_state(
+                        {circuit_snap.input_names[i]: (r >> (num_in - 1 - i)) & 1 for i in range(num_in)}
+                    )
+                    out_tag = "_".join(f"{k}{v}" for k, v in list(ovals.items())[:4])
+                    if len(ovals) > 4:
+                        out_tag += f"_+{len(ovals) - 4}out"
+                    fname = f"Durum_{r:02d}_{bits_str}_{out_tag}.png"
+                    fpath = out_folder / fname
+                    res.image.save(fpath, format="PNG")
+                    rendered_imgs.append(res.image)
+                    saved_files.append(fpath)
+                    pdf_pages.append((f"State #{r:02d} ({bits_str})", res.image))
+
+                # 4) 4K Özet Paftası + Kayıpsız 300-DPI PDF Raporu
+                sheet = create_contact_sheet(rendered_imgs, cols=2 if len(rendered_imgs) > 1 else 1)
+                sheet_path = out_folder / "_Toplu_Simulasyon_Paftasi_4K.png"
+                sheet.save(sheet_path, format="PNG")
+                saved_files.append(sheet_path)
+
+                pdf_path = out_folder / "_LogicLab_Tam_Rapor_300DPI.pdf"
+                save_lossless_highres_pdf(pdf_path, pdf_pages)
+                saved_files.append(pdf_path)
+
+                # 5) TXT Rehberler ve .sim1 Dosyası
+                pre_path = out_folder / "PreLab_Karnaugh_ve_Boolean_Cozum.txt"
+                pre_path.write_text(prelab_snap, encoding="utf-8")
+                saved_files.append(pre_path)
+
+                guide_path = out_folder / "Devre_Kurulum_Rehberi_1_2_3.txt"
+                guide_path.write_text(guide_snap, encoding="utf-8")
+                saved_files.append(guide_path)
+
+                sim1_path = out_folder / "devre_semasi.sim1"
+                sim1_path.write_text(export_simulide_sim1(circuit_snap, opts), encoding="utf-8")
+                saved_files.append(sim1_path)
+
+                ltx_path = out_folder / "Truth_Table_LaTeX.tex"
+                ltx_path.write_text(latex_snap, encoding="utf-8")
+                saved_files.append(ltx_path)
+
+                # 6) ZIP Arşivi
+                zip_path = out_folder / f"LogicLab_Tam_Paket_{len(rows)}_Durum.zip"
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for fp in saved_files:
+                        zf.write(fp, fp.name)
+
+                self.exportFinished.emit(True, str(out_folder), len(rows))
+            except Exception as exc:
+                self.exportFinished.emit(False, str(exc), 0)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_export_finished(self, ok: bool, info: str, count: int) -> None:
+        self.btn_export_zip.setEnabled(True)
+        self.btn_export_zip.setText("📸 Tüm Paketi Kaydet (SS + K-Map + Pre-Lab + ZIP)")
+        if ok:
+            self._set_status(f"✓ {count} durum + K-Map + 300-DPI PDF paketi hazır!")
+            if os.name == "nt" and os.path.isdir(info):
+                os.startfile(info)
+        else:
+            QMessageBox.critical(self, "Dışa Aktarma Hatası", info)
+
+    def export_pdf_report(self) -> None:
+        if self.circuit is None:
+            return
+        rows = self._sorted_target_rows()
+        if not rows:
+            return
+
+        default_pdf = str(
+            Path(self.cfg.get("last_export_dir", str(Path.home() / "Desktop")))
+            / f"LogicLab_300DPI_Rapor_{len(rows)}_Durum.pdf"
+        )
+        out_pdf, _ = QFileDialog.getSaveFileName(
+            self,
+            "300-DPI Kayıpsız PDF Raporunu Kaydet (K-Map + Pre-Lab + Simülasyon)",
+            default_pdf,
+            "PDF Dosyası (*.pdf)",
+        )
+        if not out_pdf:
+            return
+        self.cfg["last_export_dir"] = str(Path(out_pdf).parent)
+        self._save_config()
+
+        self._set_status("⏳ 300-DPI Kayıpsız PDF üretiliyor...", "#f59e0b")
+        QApplication.processEvents()
+
+        opts = self._get_render_options()
+        pages: List[Tuple[str, Image.Image]] = []
+
+        # 1) Tüm çıkışların 300-DPI K-Map sayfaları
+        for oname in self.output_names:
+            hi_km = solve_and_render_kmap(
+                self.input_names, oname, self.table_outputs[oname], output_scale=HI_DPI_EXPORT_SCALE
+            )
+            pages.append((f"Karnaugh Map - {oname}", hi_km.image))
+
+        # 2) Pre-Lab Cebirsel Çözüm & 1->2->3 Kurulum Sayfaları
+        pages.extend(
+            render_prelab_summary_pages(
+                f"Girişler: {', '.join(self.input_names)}  |  Çıkışlar: {', '.join(self.output_names)}",
+                self._raw_prelab_text,
+                self._raw_guide_text,
+            )
+        )
+
+        # 3) Seçili tüm simülasyon durumları (300-DPI)
+        num_in = len(self.input_names)
+        for r in rows:
+            bits_str = format(r, f"0{num_in}b")
+            hi_sch = render_circuit_state(self.circuit, r, opts, output_scale=HI_DPI_EXPORT_SCALE)
+            pages.append((f"Simulation State #{r:02d} ({bits_str})", hi_sch.image))
+
+        save_lossless_highres_pdf(out_pdf, pages)
+        self._set_status(f"✓ {len(pages)} sayfalık 300-DPI Kayıpsız PDF kaydedildi!")
+        if os.name == "nt" and os.path.exists(out_pdf):
+            os.startfile(out_pdf)
+
+    def export_sim1_file(self) -> None:
+        if self.circuit is None:
+            return
+        default_sim = str(
+            Path(self.cfg.get("last_export_dir", str(Path.home() / "Desktop"))) / "logic_lab_circuit.sim1"
+        )
+        out_sim, _ = QFileDialog.getSaveFileName(
+            self,
+            "SimulIDE (.sim1) Devre Dosyasını Kaydet",
+            default_sim,
+            "SimulIDE Devre Şeması (*.sim1)",
+        )
+        if not out_sim:
+            return
+        xml_txt = export_simulide_sim1(self.circuit, self._get_render_options())
+        Path(out_sim).write_text(xml_txt, encoding="utf-8")
+        self._set_status("✓ .sim1 şema dosyası kaydedildi!")
+
+    def closeEvent(self, event) -> None:
+        self._autoplay_timer.stop()
+        self._save_config()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STUDIO_QSS)
+    win = LogicLabStudioWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

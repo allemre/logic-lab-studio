@@ -1,0 +1,16 @@
+# Kullanıcı ayarları ve API anahtarları (asla GitHub'a yüklenmez)
+config.json
+.env
+
+# Python önbellek dosyaları
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Geçici çıktı paketleri
+LogicLab_Paket_*/
+PreLab_Karnaugh_Paketi_*/
+*.DS_Store
+Thumbs.db
