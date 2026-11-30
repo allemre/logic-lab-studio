@@ -710,9 +710,11 @@ def render_circuit_state(
             signal_origins[gate.gate_id] = out_pin
             if gate.gate_type == "NOT":
                 all_gate_boxes.append((gx - 16 * s, gy - 16 * s, gx + 25 * s, gy + 16 * s, gate.gate_id))
+                all_gate_boxes.append((gx - 18 * s, gy - 34 * s, gx - 2 * s, gy - 16 * s, gate.gate_id))
             else:
                 h_box = max(30 * s, len(gate.inputs) * 13 * s)
                 all_gate_boxes.append((gx - 23 * s, gy - h_box / 2 - 4 * s, gx + 31 * s, gy + h_box / 2 + 4 * s, gate.gate_id))
+                all_gate_boxes.append((gx - 24 * s, gy - h_box / 2 - 21 * s, gx - 4 * s, gy - h_box / 2, gate.gate_id))
 
     # 4) Tüm Sinyallerin Hedef Pinlerini Topla (Şeritsiz, Nokta Düğümlü Doğrudan Bağlantı!)
     # sig -> [(dst_x, dst_y, dst_owner_id), ...]
@@ -778,6 +780,12 @@ def render_circuit_state(
 
     mid_canvas_y = ((usable_top + usable_bot) / 2.0) * s
 
+    # AŞAMA 1: Hedefleri hazırla, cetvel gibi düz gidebilenleri çiz ve kalan tüm sinyallerin
+    # yatay çıkış kollarını (sx -> trunk_x) ÖNCEDEN rezerve et ki hiçbir kablo başka anahtarın hattına binmesin!
+    pending_routes: List[
+        Tuple[str, float, float, float, Tuple[int, int, int], List[Tuple[float, float, str]], List[Tuple[float, float, List[Tuple[float, float]]]]]
+    ] = []
+
     for sig_name, r_targets in raw_targets.items():
         if not r_targets:
             continue
@@ -800,7 +808,7 @@ def render_circuit_state(
 
         sx, sy = signal_origins[sig_name]
 
-        # Aynı hedef kapının birden fazla bacağına (örn. NAND(X,X) tersleyici!) aynı sinyal gidiyorsa
+        # Aynı hedef kapının birden fazla bacağına (örn. NOR(x,x) / NAND(x,x) tersleyici!) aynı sinyal gidiyorsa
         # kapının hemen önünde köprüle ki boydan boya çift kablo gitmesin!
         by_owner: Dict[str, List[Tuple[float, float]]] = {}
         for dx, dy, owner_id in r_targets:
@@ -814,7 +822,6 @@ def render_circuit_state(
             else:
                 bridge_x = min(p[0] for p in pts) - 7 * s
                 mid_py = sum(p[1] for p in pts) / len(pts)
-                # Eğer kaynaktan düz gelebiliyorsa tam sy hizasından köprüye girsin!
                 min_py, max_py = min(p[1] for p in pts), max(p[1] for p in pts)
                 entry_y = sy if (min_py - 1 * s <= sy <= max_py + 1 * s) else mid_py
                 targets.append((bridge_x, entry_y, owner_id))
@@ -840,7 +847,9 @@ def render_circuit_state(
             base_in_x = (sw_cx_l + 36 + pulldown_zone) * s
             trunk_x = _alloc_x(base_in_x + v_idx * 11 * s, 1.0)
         else:
-            if len(targets) == 1 and targets[0][0] > sx + 20 * s:
+            # Eğer tüm ileri hedeflere kendi sy yüksekliğinden düz gidip hedefin önünde inebiliyorsa
+            # gereksiz erken trunk_x kırılması yapma; çıkışa yakın temiz bir trunk_x ayır
+            if len(targets) == 1 and targets[0][0] > sx + 20 * s and not _hits_any_gate(sx + 18 * s, targets[0][0], targets[0][1], {sig_name, targets[0][2]}):
                 pref_tx = (sx + targets[0][0]) / 2.0
             else:
                 pref_tx = sx + 18 * s
@@ -848,7 +857,10 @@ def render_circuit_state(
 
         draw.line([(sx, sy), (trunk_x, sy)], fill=wcol, width=lw_wire)
         used_horiz_segs.append((sy, min(sx, trunk_x), max(sx, trunk_x), sig_name))
+        pending_routes.append((sig_name, sx, sy, trunk_x, wcol, targets, bridged_ties))
 
+    # AŞAMA 2: Tüm çıkış kolları koruma altındayken hedef dallanmalarını en kısa monoton yoldan çiz!
+    for sig_name, sx, sy, trunk_x, wcol, targets, bridged_ties in pending_routes:
         tap_ys: List[float] = []
         for dx, dy, dst_id in targets:
             is_feedback = (dx < trunk_x - 2 * s)
@@ -867,7 +879,6 @@ def render_circuit_state(
                             used_horiz_segs.append((lane_y, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
                             break
                 if lane_y is None:
-                    # Çok katmanlı dış geri besleme: Üst veya alt temiz geri besleme otobanından dön!
                     if dy <= mid_canvas_y:
                         base_fb_y = (usable_top - 22) * s
                         lane_y = _alloc_free_y(base_fb_y, trunk_x, drop_x, sig_name, -1.0, set())
@@ -881,24 +892,69 @@ def render_circuit_state(
                 continue
 
             ign = {sig_name, dst_id}
+            # Kademe 1: Doğrudan dy yüksekliğinden düz yatay giriş (en sade L/T bağlantı)
             if not _hits_any_gate(trunk_x, dx, dy, ign) and not _horiz_collides(dy, trunk_x, dx, sig_name):
                 tap_ys.append(dy)
                 draw.line([(trunk_x, dy), (dx, dy)], fill=wcol, width=lw_wire)
                 used_horiz_segs.append((dy, min(trunk_x, dx), max(trunk_x, dx), sig_name))
-            else:
-                drop_x = _alloc_x(dx - 18 * s, -1.0)
-                near_step = -1.0 if dy <= mid_canvas_y else 1.0
-                cand_near = dy + near_step * 14 * s
-                if not _hits_any_gate(trunk_x, drop_x, cand_near, ign) and not _horiz_collides(cand_near, trunk_x, drop_x, sig_name):
-                    lane_y = cand_near
-                    used_horiz_segs.append((lane_y, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
-                else:
-                    base_lane = (usable_top - 14) * s if dy <= mid_canvas_y else (usable_bot + 8) * s
-                    lane_y = _alloc_free_y(base_lane, trunk_x, drop_x, sig_name, -1.0 if dy <= mid_canvas_y else 1.0, ign)
+                continue
 
-                tap_ys.append(lane_y)
-                draw.line([(trunk_x, lane_y), (drop_x, lane_y), (drop_x, dy), (dx, dy)], fill=wcol, width=lw_wire)
-                used_horiz_segs.append((dy, min(drop_x, dx), max(drop_x, dx), sig_name))
+            # dy hizası dolu veya önünde ara kapı var -> Hedefin hemen solunda temiz bir dikey iniş sütunu (drop_x) aç
+            drop_x = _alloc_x(dx - 16 * s, -1.0)
+            chosen_lane: Optional[float] = None
+
+            # Kademe 2: Kaynağın kendi yüksekliği (sy) ara katman boyunca boşsa DÜZ İLERLE, hedefin önünde in!
+            # (Örn: Kapı 1 üstteyken Kapı 5'e giderken tavana çıkmak yerine kendi hizasından düz gider!)
+            if (
+                drop_x > trunk_x + 3 * s
+                and abs(sy - dy) > 2 * s
+                and not _hits_any_gate(trunk_x, drop_x, sy, ign)
+                and not _horiz_collides(sy, trunk_x, drop_x, sig_name)
+                and not _horiz_collides(dy, drop_x, dx, sig_name)
+            ):
+                chosen_lane = sy
+                used_horiz_segs.append((sy, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
+
+            # Kademe 3: Önce sy ile dy ARASINDAKİ monoton kanalları dene (asla aşağı sarkıp yukarı U-dönüşü yapmaz!),
+            # bulamazsa en küçük sapmalı yakın kanalları dene
+            if chosen_lane is None:
+                cand_ys: List[float] = []
+                # 3a) sy ile dy arasındaki iç kanallar (dy'ye en yakından sy'ye doğru)
+                dist = abs(dy - sy)
+                if dist > 9 * s:
+                    dir_to_sy = -1.0 if sy < dy else 1.0
+                    step_k = 1
+                    while step_k * 8.0 * s < dist - 2.0 * s:
+                        cand_ys.append(dy + dir_to_sy * step_k * 8.0 * s)
+                        step_k += 1
+
+                # 3b) Küçük dış sapmalar (toplam dikey yol artışına göre en kısadan uzuna sıralı!)
+                extra_cands: List[float] = []
+                for mag in (8.5, 16.0, 23.5, 31.0, 38.5):
+                    for base_ref in (dy, sy):
+                        extra_cands.append(base_ref - mag * s)
+                        extra_cands.append(base_ref + mag * s)
+                extra_cands.sort(key=lambda cy_c: abs(cy_c - sy) + abs(cy_c - dy))
+                cand_ys.extend(extra_cands)
+
+                top_lim = (chrome_top + 14) * s
+                bot_lim = (usable_bot + 32) * s
+                for cand_y in cand_ys:
+                    if not (top_lim <= cand_y <= bot_lim):
+                        continue
+                    if not _hits_any_gate(trunk_x, drop_x, cand_y, ign) and not _horiz_collides(cand_y, trunk_x, drop_x, sig_name):
+                        chosen_lane = cand_y
+                        used_horiz_segs.append((cand_y, min(trunk_x, drop_x), max(trunk_x, drop_x), sig_name))
+                        break
+
+            # Kademe 4: Son çare üst/alt serbest kanal
+            if chosen_lane is None:
+                base_lane = (usable_top - 14) * s if dy <= mid_canvas_y else (usable_bot + 8) * s
+                chosen_lane = _alloc_free_y(base_lane, trunk_x, drop_x, sig_name, -1.0 if dy <= mid_canvas_y else 1.0, ign)
+
+            tap_ys.append(chosen_lane)
+            draw.line([(trunk_x, chosen_lane), (drop_x, chosen_lane), (drop_x, dy), (dx, dy)], fill=wcol, width=lw_wire)
+            used_horiz_segs.append((dy, min(drop_x, dx), max(drop_x, dx), sig_name))
 
         for bx, ey, pts in bridged_ties:
             py0, py1 = min(p[1] for p in pts), max(p[1] for p in pts)

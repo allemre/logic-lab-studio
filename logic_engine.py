@@ -1003,12 +1003,42 @@ def synthesize_from_truth_table(
         sig_name, _ = emit(mapped_roots[out_name])
         output_drivers[out_name] = sig_name
 
-    # Katmanlara göre soldan sağa, yukarıdan aşağıya 1, 2, 3, 4... şeklinde numaralandır
+    # Katmanlara göre soldan sağa ve giriş sinyallerinin dikey ağırlık merkezine (barycenter) göre
+    # yukarıdan aşağıya sırala; değişmeli kapıların bacaklarını da yukarıdan aşağıya hizala ki kablolar çaprazlanmasın!
     if gates:
-        sorted_gates = sorted(
-            gates,
-            key=lambda g: (g.stage, ALL_GATE_TYPES.index(g.gate_type) if g.gate_type in ALL_GATE_TYPES else 99),
-        )
+        sig_y_pos: Dict[str, float] = {
+            vname: (idx + 0.5) / max(1, num_vars)
+            for idx, vname in enumerate(in_list)
+        }
+        sig_y_pos["VCC"] = 0.05
+        sig_y_pos["GND"] = 0.95
+
+        by_stage: Dict[int, List[GateInstance]] = {}
+        for g in gates:
+            by_stage.setdefault(g.stage, []).append(g)
+
+        sorted_gates: List[GateInstance] = []
+        for st_idx in sorted(by_stage.keys()):
+            st_gates = by_stage[st_idx]
+
+            def _bary_key(g_item: GateInstance) -> Tuple[float, float, int]:
+                ys = [sig_y_pos.get(inp, 0.5) for inp in g_item.inputs]
+                avg_y = sum(ys) / max(1, len(ys))
+                max_y = max(ys, default=0.5)
+                span_y = max_y - min(ys, default=0.5)
+                # Tek sinyalli tersleyiciler (span=0, örn. NOR(y,y)) tam o girişin hizasında dursun!
+                weighted_y = 0.88 * avg_y + 0.12 * max_y
+                t_ord = ALL_GATE_TYPES.index(g_item.gate_type) if g_item.gate_type in ALL_GATE_TYPES else 99
+                return (round(weighted_y, 4), round(span_y, 4), t_ord)
+
+            st_sorted = sorted(st_gates, key=_bary_key)
+            cnt_st = len(st_sorted)
+            for pos_i, g_item in enumerate(st_sorted):
+                if g_item.gate_type in comm_gates and len(g_item.inputs) > 1:
+                    g_item.inputs.sort(key=lambda s_in: sig_y_pos.get(s_in, 0.5))
+                sig_y_pos[g_item.gate_id] = (pos_i + 0.5) / max(1, cnt_st)
+                sorted_gates.append(g_item)
+
         id_map = {old.gate_id: f"G{i + 1}" for i, old in enumerate(sorted_gates)}
         clean_gates: List[GateInstance] = []
         ic_slots_used: Dict[str, int] = {}
