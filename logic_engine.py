@@ -140,13 +140,24 @@ class SynthesizedCircuit:
     def default_initial_signals(self) -> Dict[str, int]:
         """Ardışıl (Flip-Flop / Latch) devreler için kararlı Q=0, Q'=1 başlangıç belleği üretir."""
         init_sig: Dict[str, int] = {"GND": 0, "0": 0, "VCC": 1, "1": 1}
+        q_drivers = {
+            drv
+            for oname, drv in self.output_drivers.items()
+            if not (oname.endswith("'") or "bar" in oname.lower() or oname.lower().endswith("n"))
+        }
         comp_drivers = {
             drv
             for oname, drv in self.output_drivers.items()
             if oname.endswith("'") or "bar" in oname.lower() or oname.lower().endswith("n")
         }
         for g in self.gates:
-            init_sig[g.gate_id] = 1 if g.gate_id in comp_drivers else 0
+            if g.gate_id in comp_drivers:
+                init_sig[g.gate_id] = 1
+            elif g.gate_id in q_drivers:
+                init_sig[g.gate_id] = 0
+            else:
+                # Ara kapılar için NAND mandal tutma seviyesi (1), NOR için (0) başlat
+                init_sig[g.gate_id] = 1 if g.gate_type == "NAND" else 0
         return init_sig
 
     def evaluate_state(

@@ -1604,6 +1604,24 @@ class LogicLabStudioWindow(QMainWindow):
         self._switch_tab("schematic")
         self._set_status(f"✓ {circ.circuit_title} yüklendi — CLK ve anahtarlarla canlı test edebilirsin!")
 
+    def _find_default_seq_start_row(self) -> int:
+        """Pr/Cr gibi aktif-düşük asenkron uçlar varsa ilk normal çalışma satırını (Pr=1, Cr=1, CLK=0) seçer."""
+        if not self.seq_results:
+            return 0
+        upper_map = {v.upper(): v for v in self.input_names}
+        pr_v = next((upper_map[k] for k in ("PR", "PRE", "PRESET", "SD") if k in upper_map), None)
+        cr_v = next((upper_map[k] for k in ("CR", "CLR", "CLEAR", "RST", "RESET", "RD") if k in upper_map), None)
+        clk_v = next((upper_map[k] for k in ("CLK", "CLOCK", "CP", "C", "EN", "E") if k in upper_map), None)
+        for idx, sr in enumerate(self.seq_results):
+            if pr_v and sr.input_bits.get(pr_v, 1) == 0:
+                continue
+            if cr_v and sr.input_bits.get(cr_v, 1) == 0:
+                continue
+            if clk_v and sr.input_bits.get(clk_v, 0) == 1:
+                continue
+            return idx
+        return 0
+
     def _load_sequential_circuit(
         self,
         circ: SynthesizedCircuit,
@@ -1653,7 +1671,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.seq_steps = generate_default_sequential_steps(circ, ocr_steps=ocr_steps)
         self.seq_results = simulate_sequential_timeline(circ, self.seq_steps)
         self.selected_rows = set(range(len(self.seq_results)))
-        self.current_row = 0
+        self.current_row = self._find_default_seq_start_row()
         if self.seq_results:
             sr0 = self.seq_results[self.current_row]
             self.live_seq_bits = dict(sr0.input_bits)
@@ -1738,7 +1756,7 @@ class LogicLabStudioWindow(QMainWindow):
         self.seq_steps = generate_default_sequential_steps(self.circuit)
         self.selected_rows = set(range(len(self.seq_steps)))
         self.lbl_middle_title.setText(f"🔁 Ardışıl Durum Tablosu ({len(self.seq_steps)} Durum)")
-        self._recompute_seq_timeline(select_row=0)
+        self._recompute_seq_timeline(select_row=self._find_default_seq_start_row())
         self._set_status(f"✓ Tüm {len(self.seq_steps)} ikili giriş durumu listelendi!")
 
     def _load_characteristic_seq_test(self) -> None:
@@ -2619,7 +2637,10 @@ class LogicLabStudioWindow(QMainWindow):
                     new_out = self._apply_input_bit_value(vname, 1 - cur_val)
                     if self.is_sequential_mode:
                         out_txt = ", ".join(f"{k}={v}" for k, v in new_out.items())
-                        self._set_status(f"🔀 {vname}={1 - cur_val}  →  {out_txt}")
+                        lock_warn = ""
+                        if self.live_seq_bits.get("Pr", 1) == 0 or self.live_seq_bits.get("Cr", 1) == 0:
+                            lock_warn = "  (⚠ Pr/Cr=0 aktif — J/K/CLK için 1 yap)"
+                        self._set_status(f"🔀 {vname}={1 - cur_val}  →  {out_txt}{lock_warn}")
                 break
 
     def _on_schematic_right_clicked(self, lx: float, ly: float) -> None:
