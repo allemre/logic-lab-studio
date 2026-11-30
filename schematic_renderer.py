@@ -934,11 +934,16 @@ def render_circuit_state(
             # • Düğüm devrenin ÜST kısmındaysa -> EN ÜSTTEN böl
             # • Düğüm devrenin ORTA kısmındaysa -> TAM ORTADAN böl
             # • Düğüm devrenin ALT kısmındaysa  -> EN ALTTAN böl
-            if chosen_lane is None and abs(sy - dy) <= 45 * s:
-                # Hedef kaynağa çok yakınsa tabana/tavana inip çıkma; sy ile dy arasındaki en kısa boş kanalı kullan
+            if chosen_lane is None and abs(sy - dy) <= 80 * s:
+                # Hedef kaynağa yakınsa tabana/tavana inip çıkma; ara kapıların hemen üstünden/altından en kısa boş kanalı kullan
                 lo_y, hi_y = min(sy, dy) - 9 * s, max(sy, dy) + 9 * s
+                near_set = [lo_y + k * 4.0 * s for k in range(int((hi_y - lo_y) / (4.0 * s)) + 1)]
+                for bx0, by0, bx1, by1, gid_b in all_gate_boxes:
+                    if bx1 > trunk_x and bx0 < drop_x:
+                        near_set.append(by0 - 4.0 * s)
+                        near_set.append(by1 + 4.0 * s)
                 near_cands = sorted(
-                    [lo_y + k * 4.0 * s for k in range(int((hi_y - lo_y) / (4.0 * s)) + 1)],
+                    {round(c, 1) for c in near_set if (sy - 80 * s) <= c <= (dy + 80 * s) or (dy - 80 * s) <= c <= (sy + 80 * s)},
                     key=lambda cy_c: abs(cy_c - sy) + abs(cy_c - dy),
                 )
                 for cand_y in near_cands:
